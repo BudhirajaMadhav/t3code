@@ -123,6 +123,29 @@ describe("terminal session reducers", () => {
     },
   );
 
+  it("keeps skipping a clipped CSI after replaying the line breaks it ran", () => {
+    let state = applyTerminalAttachStreamEvent(
+      EMPTY_TERMINAL_BUFFER_STATE,
+      {
+        type: "snapshot",
+        snapshot: { ...BASE_SNAPSHOT, ...retainTerminalSnapshotHistory("\u001b[3\r\n1234", 6) },
+      },
+      8_192,
+    );
+    let update = readTerminalOutputUpdate(state.output, INITIAL_TERMINAL_OUTPUT_CURSOR);
+    let replayed = "data" in update ? update.data : "";
+    for (const data of ["\r\n1", "mREADY"]) {
+      state = applyTerminalAttachStreamEvent(
+        state,
+        { type: "output", threadId: TARGET.threadId, terminalId: TARGET.terminalId, data },
+        8_192,
+      );
+      update = readTerminalOutputUpdate(state.output, update.cursor);
+      replayed += "data" in update ? update.data : "";
+    }
+    expect(replayed).toBe("\r\n\r\nREADY");
+  });
+
   it("prefers live attach status over stale metadata after the attach stream starts", () => {
     const summary = applyTerminalMetadataStreamEvent([], {
       type: "snapshot",
@@ -384,6 +407,28 @@ describe("terminal session reducers", () => {
       data: "lo world",
     });
     expect(state.output.retainedBytes).toBe(8);
+  });
+
+  it("skips the rest of an unfinished title when reading text after a clear", () => {
+    let state = applyTerminalAttachStreamEvent(EMPTY_TERMINAL_BUFFER_STATE, {
+      type: "snapshot",
+      snapshot: BASE_SNAPSHOT,
+    });
+    state = applyTerminalAttachStreamEvent(state, {
+      type: "cleared",
+      ...TARGET,
+      pendingControlSequence: "\u001b]0;Build ",
+    });
+    for (const data of ["pro", "gress"]) {
+      state = applyTerminalAttachStreamEvent(state, { type: "output", ...TARGET, data });
+      expect(terminalOutputText(state.output)).toBe("");
+    }
+    state = applyTerminalAttachStreamEvent(state, {
+      type: "output",
+      ...TARGET,
+      data: "\u0007ready",
+    });
+    expect(terminalOutputText(state.output)).toBe("ready");
   });
 
   it("resets for repeated snapshots and restart even when output text repeats, and erases on clear", () => {
