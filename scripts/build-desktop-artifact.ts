@@ -2827,11 +2827,11 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
     // binary as Node, and that mode still accepts inspector flags.
-    electronFuses: {
-      enableNodeCliInspectArguments: false,
-      // Nothing signs an unsigned macOS build after the flip, which voids its ad hoc signature.
-      resetAdHocDarwinSignature: platform === "mac" && !signed,
-    },
+    // Fork: an unsigned macOS build skips the flip. The flip forces an ad hoc re-sign under the
+    // official app id, and Jamf Protect quarantines that bundle. The binary stays linker-signed.
+    ...(platform === "mac" && !signed
+      ? {}
+      : { electronFuses: { enableNodeCliInspectArguments: false } }),
     files: [
       ...DESKTOP_FILE_EXCLUSIONS,
       ...(platform === "mac"

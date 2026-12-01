@@ -603,7 +603,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }),
   );
 
-  it.effect("packages every platform with Node inspector flags off and run-as-Node left on", () =>
+  it.effect("turns Node inspector flags off except on unsigned macOS builds", () =>
     Effect.gen(function* () {
       const fuses = (platform: "mac" | "linux" | "win", target: string, signed: boolean) =>
         createBuildConfig(platform, target, "0.0.33", signed, false, undefined, undefined).pipe(
@@ -613,20 +613,14 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       // The desktop app starts its server and the `t3` shim by running its own binary as Node.
       assert.deepEqual(yield* fuses("linux", "AppImage", false), {
         enableNodeCliInspectArguments: false,
-        resetAdHocDarwinSignature: false,
       });
       assert.deepEqual(yield* fuses("win", "nsis", false), {
         enableNodeCliInspectArguments: false,
-        resetAdHocDarwinSignature: false,
       });
-      // Nothing signs an unsigned macOS build after the flip, so the flip re-signs it ad hoc.
-      assert.deepEqual(yield* fuses("mac", "dmg", false), {
-        enableNodeCliInspectArguments: false,
-        resetAdHocDarwinSignature: true,
-      });
+      // Fork: an ad hoc re-sign under the official app id gets quarantined by Jamf Protect.
+      assert.isUndefined(yield* fuses("mac", "dmg", false));
       assert.deepEqual(yield* fuses("mac", "dmg", true), {
         enableNodeCliInspectArguments: false,
-        resetAdHocDarwinSignature: false,
       });
     }),
   );
