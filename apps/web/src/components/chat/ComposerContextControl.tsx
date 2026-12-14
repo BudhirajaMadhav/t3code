@@ -15,6 +15,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import { cn } from "~/lib/utils";
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import { formatContextWindowTokens } from "~/lib/contextWindow";
+import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { useNowSecond } from "~/hooks/useNowSecond";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { readContextBreakdown } from "~/state/contextBreakdown";
@@ -85,6 +86,7 @@ export function ComposerContextControl(props: {
   readonly compactDisabled: boolean;
 }) {
   const { data, usage } = props;
+  const locale = useFormattingLocale();
   const expiresAtMs = data.promptCache?.expiresAtMs ?? null;
   const percent = Math.max(0, Math.min(100, usage.usedPercentage ?? 0));
 
@@ -97,7 +99,7 @@ export function ComposerContextControl(props: {
             <span className="sr-only">
               {usage.maxTokens !== null && usage.usedPercentage !== null
                 ? `Context window ${formatPercent(usage.usedPercentage)} used`
-                : `Context window ${formatContextWindowTokens(usage.usedTokens)} tokens used`}
+                : `Context window ${formatContextWindowTokens(usage.usedTokens, locale)} tokens used`}
             </span>
             {expiresAtMs === null ? null : (
               <CacheCountdownBadge expiresAtMs={expiresAtMs} isWorking={data.isWorking} />
@@ -191,6 +193,7 @@ function ContextPopoverBody(props: {
   readonly compactDisabled: boolean;
 }) {
   const { data, usage } = props;
+  const locale = useFormattingLocale();
   // The popup mounts on open, so this is the moment the popover was opened.
   const [openedAt] = useState(Date.now);
   const driverLabel = providerClients.get(data.driver)?.label ?? String(data.driver);
@@ -210,8 +213,8 @@ function ContextPopoverBody(props: {
         title="Context"
         aside={
           usage.maxTokens !== null
-            ? `${formatContextWindowTokens(usage.usedTokens)} / ${formatContextWindowTokens(usage.maxTokens ?? null)}`
-            : formatContextWindowTokens(usage.usedTokens)
+            ? `${formatContextWindowTokens(usage.usedTokens, locale)} / ${formatContextWindowTokens(usage.maxTokens ?? null, locale)}`
+            : formatContextWindowTokens(usage.usedTokens, locale)
         }
       >
         {usage.maxTokens !== null ? (

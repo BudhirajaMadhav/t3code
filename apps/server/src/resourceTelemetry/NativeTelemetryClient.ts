@@ -201,6 +201,10 @@ export class NativeTelemetryClient extends Context.Service<
       summaryOnly: boolean,
     ) => Effect.Effect<void, NativeTelemetryClientError>;
     readonly sampleNow: Effect.Effect<NativeTelemetrySnapshot, NativeTelemetryClientError>;
+    readonly processFootprints?: Effect.Effect<
+      ReadonlyArray<ResourceMonitorProcessTableEntry>,
+      NativeTelemetryClientError
+    >;
     readonly processIdentities?: Effect.Effect<
       ReadonlyArray<ResourceMonitorProcessTableEntry>,
       NativeTelemetryClientError
@@ -299,7 +303,7 @@ function resolveLiveSampleIntervalMs(snapshot: HostPowerSnapshot): number {
 }
 
 // Desktop power samples also commit control state; avoid a span for each sample.
-export const commitCollectionControlUpdate = Effect.fnUntraced(function* <E, R>(
+const commitCollectionControlUpdate = Effect.fnUntraced(function* <E, R>(
   desiredState: Ref.Ref<CollectionControl>,
   appliedState: Ref.Ref<CollectionControl>,
   update: (current: CollectionControl) => CollectionControl,
@@ -315,7 +319,7 @@ export const commitCollectionControlUpdate = Effect.fnUntraced(function* <E, R>(
   return [previousDesired, next] as const;
 });
 
-export function synchronizeCollectionControlOnStart<E1, R1, E2, R2>(
+function synchronizeCollectionControlOnStart<E1, R1, E2, R2>(
   mutex: Semaphore.Semaphore,
   desiredState: Ref.Ref<CollectionControl>,
   appliedState: Ref.Ref<CollectionControl>,
@@ -380,7 +384,7 @@ function canCommandNativeTelemetrySidecar(
   return hasHandle && (status === "healthy" || status === "degraded");
 }
 
-export function requestProcessTable<A, E>(
+function requestProcessTable<A, E>(
   write: Effect.Effect<void, E>,
   response: Deferred.Deferred<A, E>,
   timeout: Duration.Duration,
@@ -1052,7 +1056,7 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     );
   });
 
-  const processTable = Effect.fnUntraced(function* (identities: boolean) {
+  const processTable = Effect.fnUntraced(function* (mode: "basic" | "identities" | "footprints") {
     const current = yield* Ref.get(state);
     if (!canCommandNativeTelemetrySidecar(current.status, Option.isSome(current.handle))) {
       return yield* new NativeTelemetryUnavailable({
@@ -1060,12 +1064,21 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
       });
     }
 
-    if (identities && !Option.getOrUndefined(current.hello)?.capabilities.processIdentities) {
+    const capabilities = Option.getOrUndefined(current.hello)?.capabilities;
+    if (mode === "footprints" && !capabilities?.processFootprints) {
+      return yield* new NativeTelemetryUnavailable({ reason: "process footprints unavailable" });
+    }
+    if (mode !== "basic" && !capabilities?.processIdentities) {
       return yield* new NativeTelemetryUnavailable({ reason: "process identities unavailable" });
     }
 
     // A busy monitor must leave time for the cleanup tracker's ps fallback.
-    const timeout = identities ? Duration.millis(250) : PROCESS_TABLE_REQUEST_TIMEOUT;
+    const timeout =
+      mode === "identities"
+        ? Duration.millis(250)
+        : mode === "footprints"
+          ? MEMORY_PRESSURE_REQUEST_TIMEOUT
+          : PROCESS_TABLE_REQUEST_TIMEOUT;
     const requestId = yield* random
       .uuidV4()
       .pipe(
@@ -1085,7 +1098,8 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     const write = writeCommand(Option.getOrThrow(current.handle), {
       version: RESOURCE_MONITOR_PROTOCOL_VERSION,
       type: "processTable",
-      ...(identities ? { identities } : {}),
+      ...(mode !== "basic" ? { identities: true } : {}),
+      ...(mode === "footprints" ? { footprints: true } : {}),
       requestId,
     });
     return yield* requestProcessTable(write, deferred, timeout).pipe(
@@ -1168,8 +1182,9 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
     setHostPowerState,
     setSummaryOnly,
     sampleNow,
-    processTable: processTable(false),
-    processIdentities: processTable(true),
+    processTable: processTable("basic"),
+    processIdentities: processTable("identities"),
+    processFootprints: processTable("footprints"),
     memoryPressureLevel,
     retry: Ref.get(state).pipe(
       Effect.flatMap((current) =>
