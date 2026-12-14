@@ -2270,6 +2270,7 @@ export function threadShellFromProjection(
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     runs,
     pullRequests: projection.thread.pullRequests,
+    slackThreads: projection.thread.slackThreads,
   });
   const runningSubagentCount = deriveRunningSubagentCount({
     latestRun,
@@ -2298,6 +2299,9 @@ export function threadShellFromProjection(
       ? {}
       : { branchPullRequest: projection.thread.branchPullRequest }),
     ...(projection.thread.issues === undefined ? {} : { issues: projection.thread.issues }),
+    ...(projection.thread.slackThreads === undefined
+      ? {}
+      : { slackThreads: projection.thread.slackThreads }),
     ...(projection.thread.activeOrderKey === undefined
       ? {}
       : { activeOrderKey: projection.thread.activeOrderKey }),
@@ -2601,6 +2605,9 @@ function shellFromState(input: {
       ? {}
       : { branchPullRequest: input.state.thread.branchPullRequest }),
     ...(input.state.thread.issues === undefined ? {} : { issues: input.state.thread.issues }),
+    ...(input.state.thread.slackThreads === undefined
+      ? {}
+      : { slackThreads: input.state.thread.slackThreads }),
     ...(input.state.thread.activeOrderKey === undefined
       ? {}
       : { activeOrderKey: input.state.thread.activeOrderKey }),
@@ -11967,6 +11974,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             activeProviderThreadId: thread.activeProviderThreadId,
             hasActiveRun: row.active_run_id !== null,
             pullRequests: thread.pullRequests,
+            slackThreads: thread.slackThreads,
           }),
         ];
         const runningSubagentCount = deriveRunningSubagentCount({

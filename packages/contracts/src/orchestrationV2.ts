@@ -68,6 +68,11 @@ import {
 import { ModelSelection } from "./modelSelection.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
 import {
+  ThreadSlackThreadKey,
+  ThreadSlackThreadLink,
+  ThreadSlackThreadWatch,
+} from "./threadSlack.ts";
+import {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
   ThreadPullRequestKey,
@@ -595,6 +600,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
+  /** Fork: Slack threads linked to this thread; optional so upstream servers and clients decode. */
+  slackThreads: Schema.optional(Schema.Array(ThreadSlackThreadLink)),
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
@@ -2670,6 +2677,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
+  /** Fork: Slack threads linked to this thread; optional so upstream servers and clients decode. */
+  slackThreads: Schema.optional(Schema.Array(ThreadSlackThreadLink)),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(OrchestrationV2AppThread.fields.forkedFrom),
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
@@ -2766,6 +2775,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   pullRequests: OrchestrationV2ThreadShell.fields.pullRequests,
   branchPullRequest: OrchestrationV2ThreadShell.fields.branchPullRequest,
   issues: OrchestrationV2ThreadShell.fields.issues,
+  slackThreads: OrchestrationV2ThreadShell.fields.slackThreads,
   lineage: Schema.optionalKey(OrchestrationV2ThreadShell.fields.lineage),
   forkedFrom: Schema.optionalKey(OrchestrationV2ThreadShell.fields.forkedFrom),
   activeProviderThreadId: Schema.optionalKey(
@@ -3724,6 +3734,35 @@ export const OrchestrationV2Command = Schema.Union([
     ...ThreadIssueKey.fields,
   }),
   Schema.Struct({
+    type: Schema.Literal("thread.slack-thread.link"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    ...ThreadSlackThreadKey.fields,
+    url: TrimmedNonEmptyString,
+    title: Schema.NullOr(TrimmedNonEmptyString),
+    channelName: Schema.NullOr(TrimmedNonEmptyString),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.slack-thread.unlink"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    ...ThreadSlackThreadKey.fields,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.slack-thread.watch"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    ...ThreadSlackThreadKey.fields,
+    watching: Schema.Boolean,
+    /** Required to start: the newest reply now, so only later replies wake. */
+    baseline: Schema.optional(
+      Schema.Struct({
+        lastSeenTs: TrimmedNonEmptyString,
+        selfUserId: Schema.NullOr(TrimmedNonEmptyString),
+      }),
+    ),
+  }),
+  Schema.Struct({
     type: Schema.Literal("thread.pull-request.watch"),
     commandId: CommandId,
     threadId: ThreadId,
@@ -4134,6 +4173,21 @@ const OrchestrationV2InternalCommand = Schema.Union([
         includesRemarks: Schema.optional(Schema.Boolean),
         /** With `others`, each pull request's own part, in the same order. */
         sections: Schema.optional(Schema.Array(PullRequestWakeSection)),
+      }),
+    ),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.slack-thread-watch.sync"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    ...ThreadSlackThreadKey.fields,
+    startedAt: IsoDateTime,
+    watch: Schema.NullOr(ThreadSlackThreadWatch),
+    wake: Schema.optional(
+      Schema.Struct({
+        messageId: MessageId,
+        text: Schema.String,
+        notification: OrchestrationV2Notification,
       }),
     ),
   }),

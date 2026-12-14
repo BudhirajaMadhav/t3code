@@ -6,6 +6,7 @@ import type {
   OrchestrationV2TurnItem,
   ThreadId,
   ThreadPullRequestLink,
+  ThreadSlackThreadLink,
 } from "@t3tools/contracts";
 import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import * as Predicate from "effect/Predicate";
@@ -156,6 +157,11 @@ type PendingBackgroundWorkPullRequest = Pick<
   readonly snapshot: Pick<NonNullable<ThreadPullRequestLink["snapshot"]>, "state"> | null;
 };
 
+type PendingBackgroundWorkSlackThread = Pick<
+  ThreadSlackThreadLink,
+  "channelId" | "threadTs" | "channelName" | "watch"
+>;
+
 type PendingBackgroundWorkProviderThread = Pick<
   OrchestrationV2ProviderThread,
   "id" | "pendingBackgroundTasks"
@@ -287,6 +293,7 @@ export function derivePendingBackgroundWork(input: {
   /** Excludes rolled-back runs; optional only when the caller already filtered them, as SQL shell reads do. */
   readonly runs?: ReadonlyArray<PendingBackgroundWorkRun>;
   readonly pullRequests?: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined;
+  readonly slackThreads?: ReadonlyArray<PendingBackgroundWorkSlackThread> | undefined;
 }): ReadonlyArray<PendingBackgroundWorkTask> {
   const hasActiveRun =
     input.hasActiveRun ??
@@ -299,7 +306,10 @@ export function derivePendingBackgroundWork(input: {
   }
   // A rewind leaves the thread's pull request watches in place.
   if (input.latestRun == null || input.latestRun.status === "rolled_back") {
-    return pullRequestWatchTasks(input.pullRequests);
+    return [
+      ...pullRequestWatchTasks(input.pullRequests),
+      ...slackThreadWatchTasks(input.slackThreads),
+    ];
   }
   if (!isLatestRunSettledForBackgroundWait(input.latestRun)) {
     return [];
@@ -339,6 +349,7 @@ export function derivePendingBackgroundWork(input: {
   }
 
   for (const task of pullRequestWatchTasks(input.pullRequests)) byTaskId.set(task.taskId, task);
+  for (const task of slackThreadWatchTasks(input.slackThreads)) byTaskId.set(task.taskId, task);
 
   // Follow-up tasks can share a child thread; the pending list counts agents, not messages.
   const childThreadIds = new Set<ThreadId>();
@@ -406,6 +417,24 @@ export function deriveRunningSubagentCount(input: {
     count += 1;
   }
   return count;
+}
+
+// A Slack watch waits on a person's reply, so it holds the thread for as long as it is on.
+function slackThreadWatchTasks(
+  slackThreads: ReadonlyArray<PendingBackgroundWorkSlackThread> | undefined,
+): Array<PendingBackgroundWorkTask> {
+  return (slackThreads ?? []).flatMap((link) =>
+    link.watch === undefined
+      ? []
+      : [
+          {
+            taskId: `slack-thread-watch:${link.channelId}/${link.threadTs}`,
+            description: `Watching Slack thread #${link.channelName ?? link.channelId}`,
+            kind: "monitor" as const,
+            awaited: true as const,
+          },
+        ],
+  );
 }
 
 function pullRequestWatchTasks(

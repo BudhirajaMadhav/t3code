@@ -376,6 +376,34 @@ describe("derivePendingBackgroundWork kinds", () => {
       expect(backgroundWorkHoldsCompletion(tasks)).toBe(true);
     });
 
+    it("makes a watched Slack thread an awaited monitor task, and an unwatched link none", () => {
+      const slackWatch = {
+        startedAt: "2026-12-14T10:00:00.000Z",
+        lastSeenTs: "1797244259.148159",
+        selfUserId: "U0826Q8MG3Y",
+        wakes: 0,
+        failures: 0,
+      };
+      const tasks = derivePendingBackgroundWork({
+        latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+        providerThreads: [],
+        turnItems: [],
+        slackThreads: [
+          { channelId: "C1", threadTs: "1.1", channelName: "inch-prs", watch: slackWatch },
+          { channelId: "C2", threadTs: "2.2", channelName: null },
+        ],
+      });
+      expect(tasks).toEqual([
+        {
+          taskId: "slack-thread-watch:C1/1.1",
+          description: "Watching Slack thread #inch-prs",
+          kind: "monitor",
+          awaited: true,
+        },
+      ]);
+      expect(backgroundWorkHoldsCompletion(tasks)).toBe(true);
+    });
+
     it("keeps watching after a rewind while dropping the rolled-back run's work", () => {
       const tasks = derivePendingBackgroundWork({
         latestRun: { id: "run-2" as never, ordinal: 2, status: "rolled_back" },
