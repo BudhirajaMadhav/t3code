@@ -18,6 +18,7 @@ import {
 import {
   threadIssueKeysEqual,
   threadSlackThreadKeysEqual,
+  withoutSlackThreadWatch,
   type ThreadSlackThreadLink,
 } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
@@ -4832,7 +4833,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         thread.deletedAt !== null ||
         thread.archivedAt !== null ||
         thread.settledOverride === "settled" ||
-        thread.settledAt !== null;
+        thread.settledAt !== null ||
+        thread.handoff?.state === "departing" ||
+        thread.handoff?.state === "departed";
       if (link?.watch?.startedAt !== command.startedAt || (wake !== undefined && inactive)) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -5714,6 +5717,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             titleRegeneration: null,
             guestShare: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
+            slackThreads: thread.slackThreads?.map(withoutSlackThreadWatch),
             updatedAt: now,
           };
         case "thread.unarchive":
@@ -6171,8 +6175,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               if (existing === undefined) return thread;
               if (!command.watching) {
                 if (existing.watch === undefined) return thread;
-                const { watch: _, ...unwatched } = existing;
-                return { ...thread, slackThreads: replace(unwatched), updatedAt: now };
+                return {
+                  ...thread,
+                  slackThreads: replace(withoutSlackThreadWatch(existing)),
+                  updatedAt: now,
+                };
               }
               if (existing.watch !== undefined || command.baseline === undefined) return thread;
               return {
@@ -6194,8 +6201,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               // A background read, not activity: the thread keeps its updatedAt.
               if (existing?.watch?.startedAt !== command.startedAt) return thread;
               if (command.watch === null) {
-                const { watch: _, ...unwatched } = existing;
-                return { ...thread, slackThreads: replace(unwatched) };
+                return { ...thread, slackThreads: replace(withoutSlackThreadWatch(existing)) };
               }
               return { ...thread, slackThreads: replace({ ...existing, watch: command.watch }) };
             }
@@ -15415,7 +15421,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const pullRequests = thread.pullRequests ?? [];
-    if (pullRequests.some((link) => link.watch !== undefined)) {
+    const watchedPullRequests = pullRequests.some((link) => link.watch !== undefined);
+    const watchedSlackThreads = (thread.slackThreads ?? []).some(
+      (link) => link.watch !== undefined,
+    );
+    if (watchedPullRequests || watchedSlackThreads) {
       yield* emitEvent({
         type: "thread.pull-request-synced",
         threadId: thread.id,
@@ -15423,7 +15433,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: input.now,
         payload: {
           ...thread,
-          pullRequests: pullRequests.map((link) => withPullRequestWatch(link, undefined)),
+          ...(watchedPullRequests
+            ? { pullRequests: pullRequests.map((link) => withPullRequestWatch(link, undefined)) }
+            : {}),
+          // Fork: a stop also ends Slack watches, which hold the thread like PR watches.
+          ...(watchedSlackThreads
+            ? { slackThreads: thread.slackThreads?.map(withoutSlackThreadWatch) }
+            : {}),
         },
       });
     }

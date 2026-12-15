@@ -32,5 +32,10 @@ export const ThreadSlackThreadLink = Schema.Struct({
 });
 export type ThreadSlackThreadLink = typeof ThreadSlackThreadLink.Type;
 
+export const withoutSlackThreadWatch = (link: ThreadSlackThreadLink): ThreadSlackThreadLink => {
+  const { watch: _, ...unwatched } = link;
+  return unwatched;
+};
+
 export const threadSlackThreadKeysEqual = (a: ThreadSlackThreadKey, b: ThreadSlackThreadKey) =>
   a.channelId === b.channelId && a.threadTs === b.threadTs;

@@ -100,10 +100,12 @@ const make = Effect.gen(function* () {
   const lock = yield* Semaphore.make(1);
   let live: { readonly query: ClaudeQuery; readonly abort: AbortController } | undefined;
 
-  const close = Effect.sync(() => {
+  const abortLive = Effect.sync(() => {
     live?.abort.abort();
     live = undefined;
   });
+  // Under the lock, so a sweep's close cannot abort a CLI that a tool call is starting or using.
+  const close = lock.withPermits(1)(abortLive);
 
   // ponytail: always the default Claude instance; pick the thread's instance if several logins matter.
   const launch = Effect.gen(function* () {
@@ -148,7 +150,8 @@ const make = Effect.gen(function* () {
           abort.signal.addEventListener("abort", () => resolve(), { once: true }),
         );
       })(),
-      options: { ...probe, env },
+      // No user settings, plugins or hooks: only the claude.ai connectors are needed.
+      options: { ...probe, settingSources: [], env },
     });
     const opened = { query, abort };
     live = opened;
@@ -157,28 +160,28 @@ const make = Effect.gen(function* () {
   }).pipe(Effect.provideService(Path.Path, path));
 
   const call = (tool: string, args: Record<string, unknown>) =>
-    lock
-      .withPermits(1)(
-        Effect.gen(function* () {
-          const opened = live ?? (yield* launch);
-          const result = yield* Effect.tryPromise({
-            try: () => mcpCall(opened.query, `${SLACK_TOOL_PREFIX}${tool}`, args),
-            catch: (cause) => failure(describe(cause)),
-          }).pipe(
-            Effect.timeoutOrElse({
-              duration: "30 seconds",
-              orElse: () => Effect.fail(failure(`${tool} timed out.`)),
-            }),
-          );
-          const text = mcpToolText(result);
-          if (text === null) return yield* failure(`${tool} returned no text.`);
-          if (Predicate.isObject(result) && result.isError === true) return yield* failure(text);
-          return text;
+    lock.withPermits(1)(
+      Effect.gen(function* () {
+        const opened = live ?? (yield* launch);
+        const result = yield* Effect.tryPromise({
+          try: () => mcpCall(opened.query, `${SLACK_TOOL_PREFIX}${tool}`, args),
+          catch: (cause) => failure(describe(cause)),
+        });
+        const text = mcpToolText(result);
+        if (text === null) return yield* failure(`${tool} returned no text.`);
+        if (Predicate.isObject(result) && result.isError === true) return yield* failure(text);
+        return text;
+      }).pipe(
+        // One deadline for starting the CLI and the call, so a CLI that never answers frees the lock.
+        Effect.timeoutOrElse({
+          duration: "60 seconds",
+          orElse: () => Effect.fail(failure(`${tool} timed out.`)),
         }),
-      )
-      .pipe(Effect.tapError(() => close));
+        Effect.tapError(() => abortLive),
+      ),
+    );
 
-  yield* Effect.addFinalizer(() => close);
+  yield* Effect.addFinalizer(() => abortLive);
 
   return SlackReader.of({
     readThread: Effect.fn("SlackReader.readThread")(function* (input) {

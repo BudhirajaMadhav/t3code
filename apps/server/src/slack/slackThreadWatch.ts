@@ -180,11 +180,9 @@ export function evaluateSlackWatch(input: {
   const wakes = watch.wakes + 1;
   const ended = wakes >= SLACK_WATCH_WAKE_LIMIT;
   const header = `New replies in the Slack thread ${link.url}${channel === null ? "" : ` (${channel})`}, which T3 Code is watching for you:`;
-  const footer = `The watch stays on: do not call watch_slack_thread again. Reply in Slack with your Slack tool if a reply is needed.${
-    ended
-      ? `\n\nT3 Code stopped watching this thread after ${SLACK_WATCH_WAKE_LIMIT} wakes. Call watch_slack_thread again if you still need it.`
-      : ""
-  }`;
+  const footer = ended
+    ? `T3 Code stopped watching this thread after ${SLACK_WATCH_WAKE_LIMIT} wakes. Call watch_slack_thread again if you still need it. Reply in Slack with your Slack tool if a reply is needed.`
+    : "The watch stays on: do not call watch_slack_thread again. Reply in Slack with your Slack tool if a reply is needed.";
   const more = "\n\n(More replies: read the thread with your Slack tool.)";
   const budget = SLACK_WAKE_TEXT_LIMIT - header.length - footer.length - more.length - 4;
   const blocks: Array<string> = [];

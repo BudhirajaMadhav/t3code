@@ -5167,6 +5167,38 @@ it.layer(Layer.fresh(layerTest))("Slack thread links", (it) => {
     }),
   );
 
+  it.effect("stopping a thread ends its Slack watch", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createWatchedThread("stop");
+      yield* startWatch(threadId, "stop");
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("slack-stop-stop"),
+        threadId,
+      });
+      const shell = yield* orchestrator.getThreadShell(threadId);
+      assert.isUndefined(shell?.slackThreads?.[0]?.watch);
+      assert.equal(shell?.slackThreads?.length, 1);
+    }),
+  );
+
+  it.effect("archiving a thread ends its Slack watch", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createWatchedThread("archive");
+      yield* startWatch(threadId, "archive");
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("slack-archive-archive"),
+        threadId,
+      });
+      const { thread } = yield* orchestrator.getThreadRecords(threadId, []);
+      assert.isUndefined(thread.slackThreads?.[0]?.watch);
+      assert.equal(thread.slackThreads?.length, 1);
+    }),
+  );
+
   it.effect("unlinking a watched Slack thread removes the watch", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

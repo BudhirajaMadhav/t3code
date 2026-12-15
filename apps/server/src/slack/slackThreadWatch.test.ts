@@ -194,6 +194,7 @@ describe("evaluateSlackWatch", () => {
     });
     expect(step?.watch).toBeNull();
     expect(step?.wake?.text).toContain("stopped watching this thread after 10 wakes");
+    expect(step?.wake?.text).not.toContain("The watch stays on");
   });
 
   it("counts a failure without waking", () => {

@@ -31,6 +31,7 @@ export class SlackThreadWatchReactor extends Context.Service<
 >()("t3/slack/SlackThreadWatchReactor") {}
 
 const endsWatch = (thread: OrchestrationV2AppThread) =>
+  thread.handoff?.state === "departed" ||
   thread.settledOverride === "settled" ||
   thread.settledAt !== null ||
   isProviderNativeSubagentThread(thread) ||
@@ -90,6 +91,8 @@ const make = Effect.gen(function* () {
     watch: ThreadSlackThreadWatch,
   ) {
     if (endsWatch(thread)) return yield* record(thread.id, link, watch, { watch: null });
+    // A move in progress may still come back; the next sweep decides.
+    if (thread.handoff?.state === "departing") return;
     const read = yield* reader
       .readThread({ channelId: link.channelId, threadTs: link.threadTs, oldest: watch.lastSeenTs })
       .pipe(
