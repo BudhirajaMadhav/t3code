@@ -80,7 +80,7 @@ const make = Effect.gen(function* () {
     (effect, threadId) =>
       effect.pipe(
         Effect.catchCause((cause) =>
-          Effect.logDebug("slack thread watch sync was not applied", { threadId, cause }),
+          Effect.logWarning("slack thread watch sync was not applied", { threadId, cause }),
         ),
       ),
   );
@@ -113,29 +113,61 @@ const make = Effect.gen(function* () {
     if (step !== null) yield* record(thread.id, link, watch, step);
   });
 
+  // Fork: created here rather than in a migration, so upstream's migration numbers stay free. The
+  // WHERE matches the sweep's, so SQLite reads only threads that have Slack links.
+  const ensureIndex = sql`
+    CREATE INDEX IF NOT EXISTS fork_projection_threads_slack_links_idx
+    ON orchestration_v2_projection_threads(thread_id)
+    WHERE deleted_at IS NULL AND archived_at IS NULL
+      AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.slackThreads[0]') END) IS NOT NULL
+  `.pipe(
+    Effect.asVoid,
+    Effect.catchCause((cause) =>
+      Effect.logWarning("slack thread watch index was not created", { cause }),
+    ),
+  );
+
+  /** Follows one thread's watched links; returns how many it found. */
+  const followThread = Effect.fn("SlackThreadWatchReactor.followThread")(function* (
+    threadId: ThreadId,
+  ) {
+    const thread = yield* projections.getThread(threadId);
+    let watched = 0;
+    for (const link of thread.slackThreads ?? []) {
+      if (link.watch === undefined) continue;
+      watched += 1;
+      yield* follow(thread, link, link.watch).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("slack thread watch read failed", { threadId, cause }),
+        ),
+      );
+    }
+    return watched;
+  });
+
   const sweep = sweeping
     .withPermits(1)(
       Effect.gen(function* () {
-        // ponytail: no index on slackThreads; add one if watched threads grow past a few hundred.
         const rows = yield* sql<{ readonly thread_id: string }>`
         SELECT thread_id FROM orchestration_v2_projection_threads
         WHERE deleted_at IS NULL AND archived_at IS NULL
           AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.slackThreads[0]') END) IS NOT NULL
       `;
         let watched = 0;
+        let unreadable = false;
         for (const row of rows) {
-          const thread = yield* projections.getThread(ThreadId.make(row.thread_id));
-          for (const link of thread.slackThreads ?? []) {
-            if (link.watch === undefined) continue;
-            watched += 1;
-            yield* follow(thread, link, link.watch).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("slack thread watch read failed", { threadId: thread.id, cause }),
-              ),
-            );
-          }
+          // One thread that cannot be read must not stop the others' watches.
+          watched += yield* followThread(ThreadId.make(row.thread_id)).pipe(
+            Effect.catchCause((cause) => {
+              unreadable = true;
+              return Effect.logWarning("slack thread watch could not read a thread", {
+                threadId: row.thread_id,
+                cause,
+              }).pipe(Effect.as(0));
+            }),
+          );
         }
-        if (watched === 0) yield* reader.close;
+        if (watched === 0 && !unreadable) yield* reader.close;
       }),
     )
     .pipe(
@@ -145,6 +177,7 @@ const make = Effect.gen(function* () {
   const start: SlackThreadWatchReactor["Service"]["start"] = Effect.fn(
     "SlackThreadWatchReactor.start",
   )(function* () {
+    yield* ensureIndex;
     yield* forkParked(sweep.pipe(Effect.repeat(Schedule.spaced(SWEEP_INTERVAL)), Effect.asVoid));
   });
 

@@ -183,13 +183,19 @@ export function evaluateSlackWatch(input: {
   const footer = ended
     ? `T3 Code stopped watching this thread after ${SLACK_WATCH_WAKE_LIMIT} wakes. Call watch_slack_thread again if you still need it. Reply in Slack with your Slack tool if a reply is needed.`
     : "The watch stays on: do not call watch_slack_thread again. Reply in Slack with your Slack tool if a reply is needed.";
-  const more = "\n\n(More replies: read the thread with your Slack tool.)";
+  const more = "\n\n(More in the thread: read it with your Slack tool.)";
   const budget = SLACK_WAKE_TEXT_LIMIT - header.length - footer.length - more.length - 4;
   const blocks: Array<string> = [];
   let used = 0;
+  let cut = false;
   for (const reply of visible) {
     const block = `${reply.author} at ${reply.time}:\n${reply.text}`;
-    if (used + block.length + 2 > budget) break;
+    if (used + block.length + 2 > budget) {
+      // A reply too long for the wake on its own still shows its start.
+      if (blocks.length === 0) blocks.push(`${block.slice(0, budget - 1)}…`);
+      cut = true;
+      break;
+    }
     blocks.push(block);
     used += block.length + 2;
   }
@@ -199,7 +205,7 @@ export function evaluateSlackWatch(input: {
     wake: {
       outcome: "updated",
       summary: `${count} new Slack repl${count === 1 ? "y" : "ies"}${channel === null ? "" : ` in ${channel}`}`,
-      text: `${header}\n\n${blocks.join("\n\n")}${blocks.length < count ? more : ""}\n\n${footer}`,
+      text: `${header}\n\n${blocks.join("\n\n")}${cut ? more : ""}\n\n${footer}`,
     },
   };
 }

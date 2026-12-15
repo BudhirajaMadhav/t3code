@@ -135,7 +135,15 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.mapError((error) => failed(`Could not read the Slack thread: ${error.detail}`)),
           );
-        const selfUserId = yield* reader.readSelfUserId.pipe(Effect.orElseSucceed(() => null));
+        // Without your Slack id, other people's Claude-sent replies could not be told from yours.
+        const selfUserId = yield* reader.readSelfUserId.pipe(
+          Effect.mapError((error) => failed(`Could not read your Slack profile: ${error.detail}`)),
+        );
+        if (selfUserId === null) {
+          return yield* failed(
+            "Could not read your Slack user id from your Slack profile. Call watch_slack_thread again.",
+          );
+        }
         // Replies before now are old news, even past the first page of a long thread.
         const nowTs = `${Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1000)}.999999`;
         const newestTs = read.replies.at(-1)?.ts;

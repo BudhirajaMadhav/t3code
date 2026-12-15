@@ -182,8 +182,16 @@ describe("evaluateSlackWatch", () => {
     );
     const step = evaluateSlackWatch({ link, watch: watch(), read: read(burst) });
     expect(step?.wake?.text.length).toBeLessThanOrEqual(SLACK_WAKE_TEXT_LIMIT);
-    expect(step?.wake?.text).toContain("(More replies: read the thread with your Slack tool.)");
+    expect(step?.wake?.text).toContain("(More in the thread: read it with your Slack tool.)");
     expect(step?.watch?.lastSeenTs).toBe("1797244300.000029");
+  });
+
+  it("cuts a single reply that is too long instead of dropping its text", () => {
+    const long = reply("1797244259.148159", { text: `start ${"y".repeat(6_000)}` });
+    const step = evaluateSlackWatch({ link, watch: watch(), read: read([long]) });
+    expect(step?.wake?.text.length).toBeLessThanOrEqual(SLACK_WAKE_TEXT_LIMIT);
+    expect(step?.wake?.text).toContain("Tanishq Vyas at 2026-12-14 16:00:59 IST:\nstart yyy");
+    expect(step?.wake?.text).toContain("…");
   });
 
   it("ends the watch on its tenth wake and says how to restart", () => {
