@@ -34,6 +34,7 @@ import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
@@ -44,6 +45,12 @@ import { reviewGuideInputFromPullRequest } from "./pullRequestReviewGuideInput.t
 import { normalizeReviewGuide, parseReviewGuideChange } from "./pullRequestReviewGuideNormalize.ts";
 
 const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,64}$/;
+const CLONE_IDLE_MS = 7 * 24 * 60 * 60_000;
+
+interface RepositoryCheckout {
+  readonly workspaceRoot: string;
+  readonly locator: RepositoryIdentity["locator"];
+}
 
 export class PullRequestReviewGuideService extends Context.Service<
   PullRequestReviewGuideService,
@@ -74,6 +81,7 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const textGeneration = yield* TextGeneration.TextGeneration;
   const git = yield* GitVcsDriver.GitVcsDriver;
+  const repositories = yield* SourceControlRepositoryService.SourceControlRepositoryService;
   const fileSystem = yield* FileSystem.FileSystem;
   const paths = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
@@ -82,6 +90,28 @@ const make = Effect.gen(function* () {
   const runs = yield* Ref.make<ReadonlyMap<string, PullRequestReviewGuideRun>>(new Map());
   // Serialize claims and guide writes so a newer claim cannot steal ownership between checking and storing.
   const ownership = yield* Semaphore.make(1);
+  const clonesDir = `${config.providerStatusCacheDir}/review-guide-repositories`;
+  // Held while pruning and while a guide claims a clone, so a clone in use is never pruned.
+  const cloneClaims = yield* Semaphore.make(1);
+  // Removes clones no guide used for a week, and clones a crash cut short.
+  const pruneClones = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const names = yield* fileSystem.readDirectory(clonesDir).pipe(Effect.orElseSucceed(() => []));
+    yield* Effect.forEach(
+      names,
+      (name) =>
+        fileSystem.stat(`${clonesDir}/${name}`).pipe(
+          Effect.flatMap((info) =>
+            Option.exists(info.mtime, (mtime) => now - mtime.getTime() > CLONE_IDLE_MS)
+              ? fileSystem.remove(`${clonesDir}/${name}`, { recursive: true, force: true })
+              : Effect.void,
+          ),
+          Effect.ignore({ log: true }),
+        ),
+      { discard: true },
+    );
+  });
+  yield* cloneClaims.withPermits(1)(pruneClones).pipe(Effect.forkIn(serviceScope));
 
   const keyFor = Effect.fn("PullRequestReviewGuideService.keyFor")(function* (
     input: PullRequestRef,
@@ -99,22 +129,129 @@ const make = Effect.gen(function* () {
     return { key, workspaceRoot: project.workspaceRoot, identity: project.repositoryIdentity };
   });
 
-  const requireOwnRepository = Effect.fn("PullRequestReviewGuideService.requireOwnRepository")(
-    function* (key: ThreadPullRequestKey, identity: RepositoryIdentity | null | undefined) {
-      const own = ownPullRequestRepositories(identity).find(
-        (candidate) =>
-          candidate.key.host === key.host && candidate.key.repository === key.repository,
-      );
-      if (own === undefined) {
-        return yield* new PullRequestOperationError({
-          operation: "generateReviewGuide",
-          detail:
-            "Guides are written from this project's checkout, and this pull request is in another repository. Write it from a project that is a checkout of that repository.",
-        });
-      }
-      return own.locator;
+  const ownLocator = (key: ThreadPullRequestKey, identity: RepositoryIdentity | null | undefined) =>
+    ownPullRequestRepositories(identity).find(
+      (candidate) => candidate.key.host === key.host && candidate.key.repository === key.repository,
+    )?.locator;
+
+  /** This project's checkout when it holds the pull request, else another project's that does. */
+  const findCheckout = Effect.fn("PullRequestReviewGuideService.findCheckout")(function* (
+    key: ThreadPullRequestKey,
+    project: {
+      readonly workspaceRoot: string;
+      readonly identity: RepositoryIdentity | null | undefined;
     },
-  );
+  ) {
+    const own = ownLocator(key, project.identity);
+    if (own !== undefined) return { workspaceRoot: project.workspaceRoot, locator: own };
+    const shells = yield* projects.listShells().pipe(Effect.orElseSucceed(() => []));
+    for (const shell of shells) {
+      const locator = ownLocator(key, shell.repositoryIdentity);
+      if (locator !== undefined) return { workspaceRoot: shell.workspaceRoot, locator };
+    }
+    return undefined;
+  });
+
+  /**
+   * The repository's URL in the form a project of the same owner uses for its own remote, so SSH
+   * host aliases and per-owner credentials carry over.
+   */
+  const ownerRemoteUrl = Effect.fn("PullRequestReviewGuideService.ownerRemoteUrl")(function* (
+    key: ThreadPullRequestKey,
+    repository: string,
+  ) {
+    const owner = key.repository.split("/")[0];
+    const shells = yield* projects.listShells().pipe(Effect.orElseSucceed(() => []));
+    for (const own of shells.flatMap((shell) =>
+      ownPullRequestRepositories(shell.repositoryIdentity),
+    )) {
+      if (own.key.host !== key.host || own.key.repository.split("/")[0] !== owner) continue;
+      const url = own.locator.remoteUrl;
+      const base = url.replace(/\/$/, "").replace(/\.git$/i, "");
+      if (!base.toLowerCase().endsWith(own.key.repository.toLowerCase())) continue;
+      return `${base.slice(0, base.length - own.key.repository.length)}${repository}${url.slice(base.length)}`;
+    }
+    return undefined;
+  });
+
+  const cachedClone = Effect.fn("PullRequestReviewGuideService.cachedClone")(function* (
+    input: PullRequestRef,
+    key: ThreadPullRequestKey,
+    provider: PullRequestDetail["provider"],
+  ) {
+    const parent = clonesDir;
+    const workspaceRoot = `${parent}/${encodeURIComponent(`${key.host}/${key.repository}`)}`;
+    const failed = (detail: string, cause?: unknown) =>
+      new PullRequestOperationError({
+        operation: "generateReviewGuide",
+        detail: `No project here is a checkout of ${key.repository}, and it could not be cloned. ${detail}`,
+        cause,
+      });
+    const exists = yield* cloneClaims.withPermits(1)(
+      pruneClones.pipe(
+        Effect.andThen(fileSystem.exists(workspaceRoot)),
+        // Each use restarts the clone's week.
+        Effect.tap((exists) =>
+          exists
+            ? DateTime.nowAsDate.pipe(
+                Effect.flatMap((now) => fileSystem.utimes(workspaceRoot, now, now)),
+              )
+            : Effect.void,
+        ),
+      ),
+    );
+    if (!exists) {
+      const repository = input.repository.includes("/") ? input.repository : key.repository;
+      const remoteUrl = yield* ownerRemoteUrl(key, repository);
+      yield* Effect.gen(function* () {
+        yield* fileSystem.makeDirectory(parent, { recursive: true });
+        // Clone beside the cache so a cut-short clone never looks like a finished one.
+        const staging = yield* fileSystem.makeTempDirectoryScoped({
+          directory: parent,
+          prefix: "clone-",
+        });
+        const destinationPath = `${staging}/repository`;
+        yield* repositories.cloneRepository(
+          remoteUrl === undefined
+            ? { provider, repository: input.repository, destinationPath }
+            : { provider, remoteUrl, destinationPath },
+          // Not bare: the server's Git refuses to discover a bare repository (safe.bareRepository).
+          { gitArgs: ["--no-checkout", "--filter=blob:none"], timeoutMs: 10 * 60_000 },
+        );
+        // A guide for another pull request in this repository can finish its clone first.
+        yield* fileSystem.rename(`${staging}/repository`, workspaceRoot).pipe(
+          Effect.catch((cause) =>
+            fileSystem.exists(workspaceRoot).pipe(
+              Effect.filterOrFail(
+                (exists) => exists,
+                () => cause,
+              ),
+            ),
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.mapError((cause) =>
+          failed("detail" in cause && typeof cause.detail === "string" ? cause.detail : "", cause),
+        ),
+      );
+    }
+    const remoteUrl = yield* git
+      .execute({
+        operation: "PullRequestReviewGuideService.cachedCloneRemote",
+        cwd: workspaceRoot,
+        args: ["remote", "get-url", "origin"],
+      })
+      .pipe(Effect.mapError((cause) => failed(cause.detail, cause)));
+    return {
+      workspaceRoot,
+      locator: {
+        source: "git-remote" as const,
+        remoteName: "origin",
+        remoteUrl: withoutRemoteUrlCredentials(remoteUrl.stdout.trim()),
+      },
+    };
+  });
 
   const readStored = (key: ThreadPullRequestKey) =>
     guides.get(key).pipe(
@@ -398,13 +535,14 @@ const make = Effect.gen(function* () {
   const write = Effect.fn("PullRequestReviewGuideService.write")(function* (
     input: PullRequestRef,
     key: ThreadPullRequestKey,
-    workspaceRoot: string,
-    locator: RepositoryIdentity["locator"],
+    checkout: RepositoryCheckout | undefined,
     detail: PullRequestDetail,
     headSha: string,
     runId: string,
     owns: Effect.Effect<boolean>,
   ) {
+    const { workspaceRoot, locator } =
+      checkout ?? (yield* cachedClone(input, key, detail.provider));
     const [activity, settings, providers, stack] = yield* Effect.all(
       [
         pullRequests.activity(input),
@@ -488,8 +626,9 @@ const make = Effect.gen(function* () {
         detail: "Review guides are off. Turn them on in Settings → Source control & issues.",
       });
     }
-    const { key, workspaceRoot, identity } = yield* keyFor(input);
-    const locator = yield* requireOwnRepository(key, identity);
+    const project = yield* keyFor(input);
+    const key = project.key;
+    const checkout = yield* findCheckout(key, project);
     const runKey = keyString(key);
     yield* pullRequests.invalidate({ reference: input });
     const [detail, stored] = yield* Effect.all([pullRequests.detail(input), readStored(key)], {
@@ -541,7 +680,7 @@ const make = Effect.gen(function* () {
       });
     // Servers sharing this repository's refs (linked worktrees) must not name the same base ref.
     const runId = yield* random.uuidV4();
-    yield* write(input, key, workspaceRoot, locator, detail, currentHeadSha, runId, owns).pipe(
+    yield* write(input, key, checkout, detail, currentHeadSha, runId, owns).pipe(
       Effect.andThen(finish(null)),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)

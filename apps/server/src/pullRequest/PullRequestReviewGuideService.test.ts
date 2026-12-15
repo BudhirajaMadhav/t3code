@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -18,6 +19,7 @@ import {
   type PullRequestStack,
   type PullRequestRef,
   type RepositoryOrigin,
+  type SourceControlCloneRepositoryInput,
 } from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
@@ -26,6 +28,7 @@ import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -163,6 +166,11 @@ const makeLayer = (input: {
   readonly identity?: typeof ACME_APP & { readonly origin?: RepositoryOrigin };
   readonly locator?: typeof ACME_APP.locator;
   readonly worktreesDirectory?: string;
+  readonly otherProjects?: ReadonlyArray<{
+    readonly workspaceRoot: string;
+    readonly repositoryIdentity: typeof ACME_APP;
+  }>;
+  readonly clones?: Array<SourceControlCloneRepositoryInput>;
 }) =>
   PullRequestReviewGuideService.layer.pipe(
     Layer.provide(
@@ -203,7 +211,43 @@ const makeLayer = (input: {
               locator: input.locator ?? { ...ACME_APP.locator, remoteUrl: input.remote },
             },
           }),
+        listShells: () => Effect.succeed(input.otherProjects ?? []),
       } as unknown as ProjectService.ProjectService["Service"]),
+    ),
+    Layer.provide(
+      Layer.effect(
+        SourceControlRepositoryService.SourceControlRepositoryService,
+        Effect.gen(function* () {
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const cloneRepository: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["cloneRepository"] =
+            (clone, options) =>
+              driver
+                .execute({
+                  operation: "test.clone",
+                  cwd: input.root,
+                  args: [
+                    "clone",
+                    "--quiet",
+                    ...(options?.gitArgs ?? []),
+                    "--",
+                    `file://${input.remote}`,
+                    clone.destinationPath,
+                  ],
+                })
+                .pipe(
+                  Effect.tap(() => Effect.sync(() => input.clones?.push(clone))),
+                  Effect.as({
+                    cwd: clone.destinationPath,
+                    remoteUrl: input.remote,
+                    repository: null,
+                  }),
+                  Effect.orDie,
+                );
+          return {
+            cloneRepository,
+          } as unknown as SourceControlRepositoryService.SourceControlRepositoryService["Service"];
+        }),
+      ),
     ),
     Layer.provide(
       Layer.succeed(ProviderRegistry.ProviderRegistry, {
@@ -537,6 +581,87 @@ it.layer(layerBase, { excludeTestServices: true })("PullRequestReviewGuideServic
         { path: "feature.txt", side: "new", start: 1, end: 3, caption: "" },
       ]);
     }),
+  );
+
+  it.effect.each(["another project", "a cached clone"] as const)(
+    "writes a guide for a pull request in another repository through %s",
+    (source) =>
+      Effect.gen(function* () {
+        const repositories = yield* makeRepositories;
+        const clones: Array<SourceControlCloneRepositoryInput> = [];
+        const cwds: Array<string> = [];
+        const stored = yield* Deferred.make<void>();
+        const context = yield* Layer.build(
+          makeLayer({
+            ...repositories,
+            stored,
+            clones,
+            identity: {
+              ...ACME_APP,
+              canonicalKey: "github.com/acme/other",
+              displayName: "acme/other",
+              name: "other",
+            },
+            otherProjects:
+              source === "another project"
+                ? [
+                    {
+                      workspaceRoot: repositories.workspace,
+                      repositoryIdentity: {
+                        ...ACME_APP,
+                        locator: { ...ACME_APP.locator, remoteUrl: repositories.remote },
+                      },
+                    },
+                  ]
+                : [
+                    // Another repository of the same owner, reached through an SSH host alias.
+                    {
+                      workspaceRoot: "/unused",
+                      repositoryIdentity: {
+                        ...ACME_APP,
+                        canonicalKey: "github.com/acme/web",
+                        displayName: "acme/web",
+                        name: "web",
+                        locator: {
+                          ...ACME_APP.locator,
+                          remoteUrl: "git@github-alias:Acme/web.git",
+                        },
+                      },
+                    },
+                  ],
+            generate: (generation) =>
+              Effect.sync(() => cwds.push(generation.cwd)).pipe(Effect.as({ stops: [] })),
+          }),
+        );
+        const service = Context.get(
+          context,
+          PullRequestReviewGuideService.PullRequestReviewGuideService,
+        );
+        const runs = yield* watchRuns;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        let stale: string | undefined;
+        for (const run of [1, 2]) {
+          if (run === 2 && clones[0] !== undefined) {
+            // A clone no guide used for over a week, beside the one in use.
+            stale = `${path.dirname(path.dirname(clones[0].destinationPath))}/stale`;
+            yield* fs.makeDirectory(stale);
+            const weekAgo = DateTime.toDateUtc(DateTime.subtract(yield* DateTime.now, { days: 8 }));
+            yield* fs.utimes(stale, weekAgo, weekAgo);
+          }
+          yield* runs.generate(service, reference);
+          const result = yield* runs.settled(service, reference);
+          assert.notStrictEqual(result.run?._tag, "Failed", JSON.stringify(result.run));
+          assert.strictEqual(result.guide?.headSha, repositories.headSha);
+        }
+        // The second run reuses the first run's clone and prunes the stale one.
+        assert.deepStrictEqual(
+          clones.map((clone) => clone.remoteUrl),
+          source === "a cached clone" ? ["git@github-alias:acme/app.git"] : [],
+        );
+        if (stale !== undefined) assert.isFalse(yield* fs.exists(stale));
+        assert.strictEqual(cwds.length, 2);
+      }),
   );
 
   it.effect("writes a guide for a pull request on a fork whose canonical key is its upstream", () =>

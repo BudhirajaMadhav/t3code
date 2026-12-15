@@ -646,15 +646,16 @@ describe("pull request guide tools", () => {
         ).toEqual([
           ["acme/web", 7, "started"],
           ["t3tools/t3code", 12, "started"],
-          ["someone/else", 1, "failed"],
+          ["someone/else", 1, "started"],
           ["someone/web", 3, "started"],
         ]);
-        expect(result.guides[2]?.detail).toContain("No project in this environment");
+        // No project holds someone/else, so it goes through the caller's and the service clones it.
         expect(
           (yield* Ref.get(harness.guideRequests)).map((ref) => [ref.projectId, ref.number]),
         ).toEqual([
           ["project-web", 7],
           [PROJECT_ID, 12],
+          [PROJECT_ID, 1],
           ["project-fork", 3],
         ]);
       }),

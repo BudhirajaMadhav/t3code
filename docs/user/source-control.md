@@ -52,6 +52,7 @@ A turn's diff shows only that turn's own edits, commits, and conflict fixes—ex
 
 Turn on **Settings → Source control & issues → Review guides** to add a **Guide** tab to pull requests. Click **Write guide** to have Claude or Codex read the PR in a temporary read-only checkout and produce an ordered tour of the change (highlighting **Look closely** spots and grouping mechanical changes at the end).
 
+- A PR in a repository that no project here is a checkout of is read from a clone T3 Code keeps for guides. The first guide for that repository clones it, so it takes longer. The clone uses the same remote address as your projects from the same owner (so SSH host aliases work), and is removed after a week without guides.
 - Customize emphasis/ordering via **Review guide instructions** in **Settings → Source control & issues** (project-overridable).
 - On web, select lines in any stop to add review comments or ask an agent about that stop.
 - Agents can also generate guides for multiple PRs when asked. Choose **Rewrite guide** from the PR's **⋯** menu after new pushes.
