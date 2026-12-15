@@ -97,7 +97,12 @@ const make = Effect.gen(function* () {
       .readThread({ channelId: link.channelId, threadTs: link.threadTs, oldest: watch.lastSeenTs })
       .pipe(
         Effect.catchTags({
-          SlackReadError: (error) => Effect.succeed({ failure: error.detail }),
+          SlackReadError: (error) =>
+            Effect.logWarning("slack thread watch read failed", {
+              threadId: thread.id,
+              failures: watch.failures + 1,
+              detail: error.detail,
+            }).pipe(Effect.as({ failure: error.detail })),
         }),
       );
     const step = evaluateSlackWatch({
