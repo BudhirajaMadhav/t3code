@@ -5048,6 +5048,147 @@ it.layer(Layer.fresh(layerSharedApplicationDataPlaneTest))("PR link events", (it
   );
 });
 
+it.layer(Layer.fresh(layerTest))("Slack thread links", (it) => {
+  const slackKey = { channelId: "C0AT2U887TN", threadTs: "1796997621.536459" };
+  const createWatchedThread = (name: string) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`slack-${name}`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`slack-${name}-create`),
+        threadId,
+        projectId: ProjectId.make("slack-project"),
+        title: "Slack",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: `/tmp/t3-slack-${name}`,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.slack-thread.link",
+        commandId: CommandId.make(`slack-${name}-link`),
+        threadId,
+        ...slackKey,
+        url: "https://acme.slack.com/archives/C0AT2U887TN/p1796997621536459",
+        title: "PRAM",
+        channelName: "inch-prs",
+      });
+      return threadId;
+    });
+  const startWatch = (threadId: ThreadId, name: string) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* orchestrator.dispatch({
+        type: "thread.slack-thread.watch",
+        commandId: CommandId.make(`slack-${name}-watch`),
+        threadId,
+        ...slackKey,
+        watching: true,
+        baseline: { lastSeenTs: "1797244106.038629", selfUserId: "U0826Q8MG3Y" },
+      });
+      const shell = yield* orchestrator.getThreadShell(threadId);
+      return shell!.slackThreads![0]!.watch!;
+    });
+  const wake = (name: string) => ({
+    messageId: MessageId.make(`message:slack-watch:${name}`),
+    text: "New replies in the Slack thread",
+    notification: {
+      source: { kind: "monitor" as const },
+      outcome: "updated" as const,
+      summary: "1 new Slack reply in #inch-prs",
+    },
+  });
+
+  it.effect("slack watch sync with a stale startedAt is rejected and sends no wake", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createWatchedThread("stale");
+      const watch = yield* startWatch(threadId, "stale");
+      const result = yield* orchestrator
+        .dispatch({
+          type: "thread.slack-thread-watch.sync",
+          commandId: CommandId.make("slack-stale-sync"),
+          threadId,
+          ...slackKey,
+          startedAt: "2020-01-01T00:00:00.000Z",
+          watch: { ...watch, lastSeenTs: "1797244259.148159", wakes: 1 },
+          wake: wake("stale"),
+        })
+        .pipe(Effect.result);
+      assert.isTrue(Result.isFailure(result));
+      const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+      assert.isFalse(messages.some((message) => message.id === "message:slack-watch:stale"));
+      const shell = yield* orchestrator.getThreadShell(threadId);
+      assert.deepEqual(shell?.slackThreads?.[0]?.watch, watch);
+    }),
+  );
+
+  it.effect(
+    "slack watch sync with the current startedAt records the watch and queues one monitor wake message",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = yield* createWatchedThread("current");
+        const watch = yield* startWatch(threadId, "current");
+        const next = { ...watch, lastSeenTs: "1797244259.148159", wakes: 1 };
+        yield* orchestrator.dispatch({
+          type: "thread.slack-thread-watch.sync",
+          commandId: CommandId.make("slack-current-sync"),
+          threadId,
+          ...slackKey,
+          startedAt: watch.startedAt,
+          watch: next,
+          wake: wake("current"),
+        });
+        const shell = yield* orchestrator.getThreadShell(threadId);
+        assert.deepEqual(shell?.slackThreads?.[0]?.watch, next);
+        const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+        const woke = messages.filter((message) => message.id === "message:slack-watch:current");
+        assert.equal(woke.length, 1);
+        assert.equal(woke[0]?.notification?.source.kind, "monitor");
+      }),
+  );
+
+  it.effect("watching a Slack thread on a settled thread is refused", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createWatchedThread("settled");
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("slack-settled-settle"),
+        threadId,
+      });
+      const result = yield* startWatch(threadId, "settled").pipe(Effect.result);
+      assert.isTrue(Result.isFailure(result));
+    }),
+  );
+
+  it.effect("unlinking a watched Slack thread removes the watch", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createWatchedThread("unlink");
+      yield* startWatch(threadId, "unlink");
+      yield* orchestrator.dispatch({
+        type: "thread.slack-thread.unlink",
+        commandId: CommandId.make("slack-unlink-unlink"),
+        threadId,
+        ...slackKey,
+      });
+      const shell = yield* orchestrator.getThreadShell(threadId);
+      assert.deepEqual(shell?.slackThreads ?? [], []);
+      assert.isFalse(
+        (shell?.pendingBackgroundTasks ?? []).some((task) =>
+          task.taskId.startsWith("slack-thread-watch:"),
+        ),
+      );
+    }),
+  );
+});
+
 it.layer(layerSharedApplicationDataPlaneTest)("shared application data plane", (it) => {
   it.effect("orders retained project transactions and V2 thread transactions in one source", () =>
     Effect.gen(function* () {

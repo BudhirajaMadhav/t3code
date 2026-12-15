@@ -15,7 +15,11 @@ import {
   runRanAfter,
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import { threadIssueKeysEqual } from "@t3tools/contracts";
+import {
+  threadIssueKeysEqual,
+  threadSlackThreadKeysEqual,
+  type ThreadSlackThreadLink,
+} from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -770,6 +774,10 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.pull-request-link.sync":
     case "thread.issue.link":
     case "thread.issue.unlink":
+    case "thread.slack-thread.link":
+    case "thread.slack-thread.unlink":
+    case "thread.slack-thread.watch":
+    case "thread.slack-thread-watch.sync":
     case "thread.pull-request.watch":
     case "thread.pull-request-watch.sync":
     case "thread.pull-request-watch.checks-reopen":
@@ -4800,6 +4808,59 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const dispatchSlackThreadWatchSync = Effect.fn("orchestrationV2.dispatch.slackThreadWatchSync")(
+    function* (
+      command: Extract<
+        OrchestrationV2ServerCommand,
+        { readonly type: "thread.slack-thread-watch.sync" }
+      >,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+      effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    ) {
+      const thread = yield* projectionStore
+        .getThread(command.threadId)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+          ),
+        );
+      const { wake, ...mutation } = command;
+      const link = (thread.slackThreads ?? []).find((candidate) =>
+        threadSlackThreadKeysEqual(candidate, command),
+      );
+      const inactive =
+        thread.deletedAt !== null ||
+        thread.archivedAt !== null ||
+        thread.settledOverride === "settled" ||
+        thread.settledAt !== null;
+      if (link?.watch?.startedAt !== command.startedAt || (wake !== undefined && inactive)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The Slack thread watch ended while it was read.",
+        });
+      }
+      yield* dispatchThreadMutation(mutation, events, effects);
+      if (wake === undefined) return;
+      yield* dispatchMessage(
+        {
+          type: "message.dispatch",
+          commandId: command.commandId,
+          threadId: command.threadId,
+          messageId: wake.messageId,
+          text: wake.text,
+          notification: wake.notification,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        },
+        events,
+        effects,
+      );
+    },
+  );
+
   // Deleted after the share change commits: the files of waiting messages it dismissed or dropped.
   const releaseGuestAttachments = (
     command: { readonly commandId: CommandId; readonly threadId: ThreadId },
@@ -4921,6 +4982,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.pull-request-link.sync"
           | "thread.issue.link"
           | "thread.issue.unlink"
+          | "thread.slack-thread.link"
+          | "thread.slack-thread.unlink"
+          | "thread.slack-thread.watch"
+          | "thread.slack-thread-watch.sync"
           | "thread.pull-request.watch"
           | "thread.pull-request-watch.sync"
           | "thread.pull-request-watch.checks-reopen"
@@ -4986,6 +5051,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         cause: `Thread ${command.threadId} is a subagent; its parent thread watches pull requests.`,
       });
+    }
+    if (command.type === "thread.slack-thread.watch" && command.watching) {
+      const refusal =
+        isProviderNativeSubagentThread(thread) || thread.lineage.relationshipToParent === "subagent"
+          ? "is a subagent; its parent thread watches Slack threads"
+          : thread.settledOverride === "settled" ||
+              thread.settledAt !== null ||
+              thread.archivedAt !== null
+            ? "is settled or archived and cannot watch Slack threads"
+            : !(thread.slackThreads ?? []).some((link) => threadSlackThreadKeysEqual(link, command))
+              ? "has not linked this Slack thread; link it first"
+              : command.baseline === undefined
+                ? "needs a baseline read to watch a Slack thread"
+                : null;
+      if (refusal !== null) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${command.threadId} ${refusal}.`,
+        });
+      }
     }
     // Agent watches use the latest executed run to catch calls racing Stop; users can still watch.
     if (
@@ -6041,6 +6127,80 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: now,
           };
         }
+        case "thread.slack-thread.link":
+        case "thread.slack-thread.unlink":
+        case "thread.slack-thread.watch":
+        case "thread.slack-thread-watch.sync": {
+          const links = thread.slackThreads ?? [];
+          const existing = links.find((link) => threadSlackThreadKeysEqual(link, command));
+          const replace = (next: ThreadSlackThreadLink | null) =>
+            links.flatMap((link) => (link === existing ? (next === null ? [] : [next]) : [link]));
+          switch (command.type) {
+            case "thread.slack-thread.link": {
+              if (existing === undefined) {
+                return {
+                  ...thread,
+                  slackThreads: [
+                    ...links,
+                    {
+                      channelId: command.channelId,
+                      threadTs: command.threadTs,
+                      url: command.url,
+                      title: command.title,
+                      channelName: command.channelName,
+                      linkedAt: DateTime.formatIso(now),
+                    },
+                  ],
+                  updatedAt: now,
+                };
+              }
+              const filled = {
+                ...existing,
+                title: existing.title ?? command.title,
+                channelName: existing.channelName ?? command.channelName,
+              };
+              if (filled.title === existing.title && filled.channelName === existing.channelName) {
+                return thread;
+              }
+              return { ...thread, slackThreads: replace(filled), updatedAt: now };
+            }
+            case "thread.slack-thread.unlink":
+              if (existing === undefined) return thread;
+              return { ...thread, slackThreads: replace(null), updatedAt: now };
+            case "thread.slack-thread.watch": {
+              if (existing === undefined) return thread;
+              if (!command.watching) {
+                if (existing.watch === undefined) return thread;
+                const { watch: _, ...unwatched } = existing;
+                return { ...thread, slackThreads: replace(unwatched), updatedAt: now };
+              }
+              if (existing.watch !== undefined || command.baseline === undefined) return thread;
+              return {
+                ...thread,
+                slackThreads: replace({
+                  ...existing,
+                  watch: {
+                    startedAt: DateTime.formatIso(now),
+                    lastSeenTs: command.baseline.lastSeenTs,
+                    selfUserId: command.baseline.selfUserId,
+                    wakes: 0,
+                    failures: 0,
+                  },
+                }),
+                updatedAt: now,
+              };
+            }
+            case "thread.slack-thread-watch.sync": {
+              // A background read, not activity: the thread keeps its updatedAt.
+              if (existing?.watch?.startedAt !== command.startedAt) return thread;
+              if (command.watch === null) {
+                const { watch: _, ...unwatched } = existing;
+                return { ...thread, slackThreads: replace(unwatched) };
+              }
+              return { ...thread, slackThreads: replace({ ...existing, watch: command.watch }) };
+            }
+          }
+        }
         case "thread.pull-request-watch.checks-reopen": {
           const linked = threadPullRequestsOf(thread);
           if (!linked.some((link) => link.watch?.checksPending !== undefined)) return thread;
@@ -6315,6 +6475,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.pull-request-synced" as const;
         case "thread.issue.link":
         case "thread.issue.unlink":
+        // Fork: Slack links ride the whole-thread issue event, so upstream clients still decode it.
+        case "thread.slack-thread.link":
+        case "thread.slack-thread.unlink":
+        case "thread.slack-thread.watch":
+        case "thread.slack-thread-watch.sync":
           return "thread.issue-synced" as const;
         case "thread.runtime-mode.set":
           return "thread.runtime-mode-updated" as const;
@@ -18244,6 +18409,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "thread.pull-request-watch.sync":
         yield* dispatchPullRequestWatchSync(command, events, effects);
+        break;
+      case "thread.slack-thread.link":
+      case "thread.slack-thread.unlink":
+      case "thread.slack-thread.watch":
+        yield* dispatchThreadMutation(command, events, effects);
+        break;
+      case "thread.slack-thread-watch.sync":
+        yield* dispatchSlackThreadWatchSync(command, events, effects);
         break;
       case "thread.guest-share.open":
       case "thread.guest-share.redeem":
