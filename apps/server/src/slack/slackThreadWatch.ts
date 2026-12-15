@@ -5,8 +5,8 @@
 import type { ThreadSlackThreadKey, ThreadSlackThreadWatch } from "@t3tools/contracts";
 import * as Predicate from "effect/Predicate";
 
-export const SLACK_WATCH_WAKE_LIMIT = 10;
-export const SLACK_WATCH_FAILURE_LIMIT = 5;
+const SLACK_WATCH_WAKE_LIMIT = 10;
+const SLACK_WATCH_FAILURE_LIMIT = 5;
 export const SLACK_WAKE_TEXT_LIMIT = 4_000;
 const TITLE_LIMIT = 120;
 const CLAUDE_SENT_MARKER = /\*Sent using\* <@[A-Z0-9]+\|Claude>/;
