@@ -1405,6 +1405,34 @@ export const unlinkThreadIssue = Effect.fn("EnvironmentCommands.unlinkThreadIssu
     commandId: yield* allocateCommandId(input),
   });
 });
+export type UnlinkThreadSlackThreadInput = Omit<
+  Extract<OrchestrationV2Command, { type: "thread.slack-thread.unlink" }>,
+  "type" | "commandId"
+> &
+  CommandMetadata;
+export const unlinkThreadSlackThread = Effect.fn("EnvironmentCommands.unlinkThreadSlackThread")(
+  function* (input: UnlinkThreadSlackThreadInput) {
+    return yield* dispatch({
+      ...input,
+      type: "thread.slack-thread.unlink",
+      commandId: yield* allocateCommandId(input),
+    });
+  },
+);
+export type WatchThreadSlackThreadInput = Omit<
+  Extract<OrchestrationV2Command, { type: "thread.slack-thread.watch" }>,
+  "type" | "commandId"
+> &
+  CommandMetadata;
+export const watchThreadSlackThread = Effect.fn("EnvironmentCommands.watchThreadSlackThread")(
+  function* (input: WatchThreadSlackThreadInput) {
+    return yield* dispatch({
+      ...input,
+      type: "thread.slack-thread.watch",
+      commandId: yield* allocateCommandId(input),
+    });
+  },
+);
 export type WatchThreadPullRequestInput = Omit<
   Extract<OrchestrationV2Command, { type: "thread.pull-request.watch" }>,
   "type" | "commandId"

@@ -45,6 +45,7 @@ import { useProject, useServerConfigs } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { useEnvironmentQuery } from "../../state/query";
 import { ThreadDetailsThreadIssueRows } from "./ThreadDetailsIssueRows";
+import { ThreadDetailsThreadSlackRows } from "./ThreadDetailsSlackRows";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { cn } from "../../lib/utils";
 import { SlidersHorizontalIcon } from "lucide-react";
@@ -259,6 +260,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                       composerTarget={props.composerDraftTarget}
                     />
                     <ThreadDetailsThreadIssueRows threadRef={activeThreadRef} />
+                    <ThreadDetailsThreadSlackRows threadRef={activeThreadRef} />
                   </>
                 ) : null}
               </>

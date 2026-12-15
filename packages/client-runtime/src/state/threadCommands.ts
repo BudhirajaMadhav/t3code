@@ -68,6 +68,7 @@ import {
   unarchiveThread,
   unlinkThreadPullRequest,
   unlinkThreadIssue,
+  unlinkThreadSlackThread,
   unpinThread,
   unsettleThread,
   unsnoozeThread,
@@ -75,6 +76,7 @@ import {
   withCommandDispatch,
   visitThread,
   watchThreadPullRequest,
+  watchThreadSlackThread,
 } from "../operations/commands.ts";
 import { connectionProjectionPhase } from "../connection/model.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
@@ -421,6 +423,18 @@ export function createThreadEnvironmentAtoms<R, E>(
     unlinkIssue: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:unlink-issue",
       execute: unlinkThreadIssue,
+      scheduler,
+      concurrency,
+    }),
+    unlinkSlackThread: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:unlink-slack-thread",
+      execute: unlinkThreadSlackThread,
+      scheduler,
+      concurrency,
+    }),
+    watchSlackThread: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:watch-slack-thread",
+      execute: watchThreadSlackThread,
       scheduler,
       concurrency,
     }),

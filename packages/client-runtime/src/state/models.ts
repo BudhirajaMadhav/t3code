@@ -255,6 +255,7 @@ export interface EnvironmentThreadShell {
   readonly branchPullRequest?: ThreadLinkedPullRequest | null;
   /** Absent from rows built before issue linking; the server sends an empty list. */
   readonly issues?: ReadonlyArray<import("@t3tools/contracts").ThreadIssueLink>;
+  readonly slackThreads?: ReadonlyArray<import("@t3tools/contracts").ThreadSlackThreadLink>;
   /**
    * Server-tracked visited watermark. `undefined` means the environment's
    * server predates visited tracking and clients should fall back to any
@@ -390,6 +391,7 @@ export function presentThreadShell(
         ? branchPullRequest
         : null,
     issues: thread.issues ?? [],
+    slackThreads: thread.slackThreads ?? [],
     lineage: thread.lineage,
     forkedFrom: thread.forkedFrom,
     linkOrigin: thread.linkOrigin ?? null,

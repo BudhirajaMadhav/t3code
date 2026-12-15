@@ -24997,5 +24997,10 @@
   "c3a10019d671f722": "Shows context usage, its breakdown, usage limits, and the prompt cache countdown in the composer.",
   "d715d22594f98618": "Reset context popover to default",
   "67dfeade671016a3": "Context popover",
-  "1299693dd75f19cf": "composer context window usage breakdown limits cache expiry countdown"
+  "1299693dd75f19cf": "composer context window usage breakdown limits cache expiry countdown",
+  "49057424c797f97b": "Slack thread",
+  "49b9761968146ee2": ["Open the Slack thread in ", ["channel"], ": ", ["title"]],
+  "46ea80918c5601a6": "Stop watching the Slack thread",
+  "2b14eb8c3d626202": "Watching: the agent wakes when someone replies. Click to stop.",
+  "143f6ea01a93738a": "Unlink the Slack thread"
 }
