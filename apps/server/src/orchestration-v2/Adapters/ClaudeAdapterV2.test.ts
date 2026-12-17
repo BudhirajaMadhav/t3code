@@ -7304,7 +7304,7 @@ describe("ClaudeAdapterV2 background tasks, wakes, ScheduleWakeup, Monitor, Stop
   );
 
   it.effect(
-    "a pending session cron reported by the Stop hook keeps the idle Claude session alive",
+    "a session cron reported by the Stop hook keeps the idle Claude session alive and is published until it ends",
     () =>
       Effect.gen(function* () {
         const h = yield* makeClaudeHarness();
@@ -7315,27 +7315,34 @@ describe("ClaudeAdapterV2 background tasks, wakes, ScheduleWakeup, Monitor, Stop
           recurring: false,
           prompt: "Start the overnight task.",
         };
-        yield* Effect.forEach(
-          (h.claude.latestOptions()?.hooks?.Stop ?? []).flatMap((m) => m.hooks),
-          (hook) =>
-            Effect.promise((signal) =>
-              hook(
-                {
-                  hook_event_name: "Stop",
-                  session_id: NATIVE_SESSION,
-                  transcript_path: "/tmp/transcript.jsonl",
-                  cwd: "/tmp",
-                  stop_hook_active: false,
-                  session_crons: [cron],
-                },
-                undefined,
-                { signal },
+        const reportCrons = (sessionCrons: ReadonlyArray<SessionCronSummary>) =>
+          Effect.forEach(
+            (h.claude.latestOptions()?.hooks?.Stop ?? []).flatMap((m) => m.hooks),
+            (hook) =>
+              Effect.promise((signal) =>
+                hook(
+                  {
+                    hook_event_name: "Stop",
+                    session_id: NATIVE_SESSION,
+                    transcript_path: "/tmp/transcript.jsonl",
+                    cwd: "/tmp",
+                    stop_hook_active: false,
+                    session_crons: [...sessionCrons],
+                  },
+                  undefined,
+                  { signal },
+                ),
               ),
-            ),
-          { concurrency: "unbounded", discard: true },
-        );
+            { concurrency: "unbounded", discard: true },
+          );
+        yield* reportCrons([cron]);
         yield* h.finishTurn("Scheduled.");
         assert.isTrue(yield* h.hasPendingBackgroundWork);
+        assert.deepEqual(h.lastProviderThread().sessionCrons, [cron]);
+
+        yield* reportCrons([]);
+        assert.isFalse(yield* h.hasPendingBackgroundWork);
+        assert.notProperty(h.lastProviderThread(), "sessionCrons");
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 

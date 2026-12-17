@@ -10557,9 +10557,11 @@
     }
   ],
   "768f1e16f55ea307": "en pause",
+  "787286496fdb9016": "Une fois",
   "ac242b57dbfa5259": "Gérer les tâches planifiées",
   "d93c0db04f4c8e46": "Modifier l’automatisation",
   "3fe420ed9b5bdb75": "Exécuter maintenant",
+  "9bf864253d51d4c9": "Définie par l’agent. Ne s’exécute que pendant que le processus de l’agent tourne.",
   "8fb82cd39825c13e": [
     "Impossible de charger les automatisations : ",
     {

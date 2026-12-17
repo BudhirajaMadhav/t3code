@@ -135,6 +135,7 @@ import {
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderRetry,
   type OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderSessionCron,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RuntimeRequest,
@@ -3445,6 +3446,7 @@ function isClaudeGoalAcknowledgement(message: SDKMessage): boolean {
 }
 
 const providerGoalsEqual = Schema.toEquivalence(Schema.NullOr(OrchestrationV2ProviderGoal));
+const sessionCronsEqual = Schema.toEquivalence(Schema.Array(OrchestrationV2ProviderSessionCron));
 
 function normalizeClaudeResultText(text: string): string {
   return text.replace(/\s+/g, " ").trim();
@@ -7496,7 +7498,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const scheduledWakeupsByNativeThread = new Map<string, number>();
         // CronCreate and /loop jobs live only in the Claude process; each turn's Stop hook reports
         // the full list, so the latest one replaces this record.
-        const sessionCronNativeThreads = new Set<string>();
+        const sessionCronsByNativeThread = new Map<
+          string,
+          ReadonlyArray<OrchestrationV2ProviderSessionCron>
+        >();
         // Native threads whose current turn Claude started by itself inside the early-fire margin.
         const possibleEarlyWakeNativeThreads = new Set<string>();
         // Turn starts a due or nearly due ScheduleWakeup may have caused.
@@ -7733,7 +7738,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           moveMapKey(settledTurnByNativeThread, fromId, toId);
           moveMapKey(scheduledWakeupsByNativeThread, fromId, toId);
           moveMapKey(modelLedgers, fromId, toId);
-          if (sessionCronNativeThreads.delete(fromId)) sessionCronNativeThreads.add(toId);
+          moveMapKey(sessionCronsByNativeThread, fromId, toId);
           if (possibleEarlyWakeNativeThreads.delete(fromId)) {
             possibleEarlyWakeNativeThreads.add(toId);
           }
@@ -7804,9 +7809,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
         // Overlays state the adapter owns per native session onto persisted provider metadata.
         const withAdapterNativeMetadata = (
-          providerThread: OrchestrationV2ProviderThread,
+          stored: OrchestrationV2ProviderThread,
           nativeThreadId: string,
         ): OrchestrationV2ProviderThread => {
+          // A stored list came from an earlier process; this one reports its own at each Stop hook.
+          const crons = sessionCronsByNativeThread.get(nativeThreadId);
+          const { sessionCrons: _stored, ...withoutCrons } = stored;
+          const providerThread =
+            crons !== undefined
+              ? { ...withoutCrons, sessionCrons: crons }
+              : stored.sessionCrons === undefined
+                ? stored
+                : withoutCrons;
           const budget = pdfBudgets.get(nativeThreadId);
           const hasAppliedTitle = appliedSessionTitles.has(nativeThreadId);
           const recordedTitle = providerThread.nativeMetadata?.title;
@@ -8419,6 +8433,27 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           });
         });
 
+        const recordSessionCrons = Effect.fnUntraced(function* (
+          nativeThreadId: string,
+          reported: ReadonlyArray<OrchestrationV2ProviderSessionCron>,
+        ) {
+          const crons = reported.map(({ id, schedule, recurring, prompt }) => ({
+            id,
+            schedule,
+            recurring,
+            prompt,
+          }));
+          const previous = sessionCronsByNativeThread.get(nativeThreadId) ?? [];
+          if (sessionCronsEqual(previous, crons)) return;
+          if (crons.length > 0) sessionCronsByNativeThread.set(nativeThreadId, crons);
+          else sessionCronsByNativeThread.delete(nativeThreadId);
+          const providerThread = (yield* Ref.get(lastProviderThreadByNativeThread)).get(
+            nativeThreadId,
+          );
+          if (providerThread === undefined) return;
+          yield* emitProviderThreadRoster({ nativeThreadId, providerThread });
+        });
+
         const rememberOpaqueTasks = (tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>) =>
           tasks.length === 0
             ? Effect.void
@@ -8648,6 +8683,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             nativeThreadId,
           );
           const hadRoster = roster.size > 0;
+          const hadCrons = sessionCronsByNativeThread.has(nativeThreadId);
           const remembered = (yield* Ref.get(lastProviderThreadByNativeThread)).get(nativeThreadId);
           const hadPersistedRoster = (remembered?.pendingBackgroundTasks?.length ?? 0) > 0;
           const priorOpaqueTombstones = taskIdSetForNativeThread(
@@ -8682,7 +8718,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ].filter((task) => !(wakeRequested && bufferedTaskNotificationIds.has(task.taskId)))
               : [];
           scheduledWakeupsByNativeThread.delete(nativeThreadId);
-          sessionCronNativeThreads.delete(nativeThreadId);
+          sessionCronsByNativeThread.delete(nativeThreadId);
           possibleEarlyWakeNativeThreads.delete(nativeThreadId);
           heldTurnNotificationsByNativeThread.delete(nativeThreadId);
           yield* clearPendingBackgroundTasksForNativeThread(nativeThreadId);
@@ -8713,7 +8749,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               tasks: lostBackgroundTasks,
             });
           }
-          if (!hadRoster && !hadPersistedRoster) {
+          if (!hadRoster && !hadPersistedRoster && !hadCrons) {
             return;
           }
           const activeContext = yield* Ref.get(activeTurn);
@@ -15449,11 +15485,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 const activeNativeThreadId =
                   (yield* Ref.get(queryContext))?.nativeThreadId ?? nativeThreadId;
                 if (hookInput.hook_event_name === "Stop" && hookInput.session_crons !== undefined) {
-                  if (hookInput.session_crons.length > 0) {
-                    sessionCronNativeThreads.add(activeNativeThreadId);
-                  } else {
-                    sessionCronNativeThreads.delete(activeNativeThreadId);
-                  }
+                  yield* recordSessionCrons(activeNativeThreadId, hookInput.session_crons);
                 }
                 if (goalsByNativeThread.get(activeNativeThreadId)?.status !== "active") return {};
                 const pendingWake = (yield* mcpSessions.read(turnInput.threadId))?.hasPendingWake;
@@ -17221,7 +17253,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               return (
                 (yield* Ref.get(activeTurn)) !== null ||
                 scheduledWakeupsByNativeThread.has(source) ||
-                sessionCronNativeThreads.has(source) ||
+                sessionCronsByNativeThread.has(source) ||
                 ((yield* Ref.get(wakeBuffers)).get(source)?.messages.length ?? 0) > 0 ||
                 (yield* owedWakeTasksForNativeThread(source)).length > 0 ||
                 (yield* hasPendingBackgroundWorkForThread(providerThread, {
@@ -17336,7 +17368,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             // A wakeup can be up to an hour out, past the idle timeout, and dies with the process.
             if (
               scheduledWakeupsByNativeThread.size > 0 ||
-              sessionCronNativeThreads.size > 0 ||
+              sessionCronsByNativeThread.size > 0 ||
               heldTurnNotificationsByNativeThread.size > 0
             ) {
               return true;

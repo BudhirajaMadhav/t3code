@@ -1,15 +1,19 @@
 import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages, Var } from "gt-react";
 import type { MessageResolver } from "~/i18n/messages";
-import { CalendarClockIcon, PencilIcon, PlayIcon, Settings2Icon } from "lucide-react";
+import { CalendarClockIcon, PencilIcon, PlayIcon, Settings2Icon, TimerIcon } from "lucide-react";
+import * as Cron from "effect/Cron";
+import * as Result from "effect/Result";
 import { useState } from "react";
 import { textDirection } from "~/textDirection";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
+  type OrchestrationV2ProviderSessionCron,
   type ScheduledTask,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -21,6 +25,8 @@ import {
 
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useNowMinute } from "../../hooks/useNowMinute";
+import { useActiveSessionCrons } from "../../state/entities";
 import { cn } from "../../lib/utils";
 import { ScheduledRelativeLabel } from "../settings/ScheduledRelativeLabel";
 import { scheduleLabel } from "../settings/scheduledTasksSettings.logic";
@@ -74,6 +80,33 @@ function taskScheduleLine(
   );
 }
 
+// The agent's process reads the cron in the server's time zone. Claude Code delays each run of a
+// recurring cron by a per-job jitter, so only a one-shot job's next run is known.
+function SessionCronScheduleLine(props: {
+  readonly cron: OrchestrationV2ProviderSessionCron;
+  readonly timeZone: string | undefined;
+}) {
+  const nowMinute = useNowMinute();
+  if (props.cron.recurring) return props.cron.schedule;
+  const parsed = Cron.parse(props.cron.schedule, props.timeZone);
+  const nextRunAt = Result.isSuccess(parsed)
+    ? Cron.next(parsed.success, Date.parse(`${nowMinute}:00.000Z`)).toISOString()
+    : null;
+  return (
+    <>
+      <T context="automation schedule">Once</T>
+      {nextRunAt === null ? null : (
+        <>
+          {" · "}
+          <T>
+            next <ScheduledRelativeLabel value={nextRunAt} />
+          </T>
+        </>
+      )}
+    </>
+  );
+}
+
 export function ThreadAutomationsPanel(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -96,12 +129,15 @@ export function ThreadAutomationsPanel(props: {
   const gt = useGT();
   const m = useMessages();
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const sessionCrons = useActiveSessionCrons(scopeThreadRef(props.environmentId, props.threadId));
 
   const boundTasks = (tasksQuery.data?.tasks ?? []).filter(
     (task) => task.threadId === props.threadId,
   );
 
-  if (tasksQuery.error === null && boundTasks.length === 0) return null;
+  if (tasksQuery.error === null && boundTasks.length === 0 && sessionCrons.length === 0) {
+    return null;
+  }
 
   const reportFailure = (title: string, error: unknown) => {
     toastManager.add(
@@ -278,6 +314,43 @@ export function ThreadAutomationsPanel(props: {
               }
               onCheckedChange={(enabled) => void toggleEnabled(task, enabled)}
             />
+          </li>
+        ))}
+        {sessionCrons.map((cron) => (
+          <li
+            key={`session-cron:${cron.id}`}
+            className={cn(
+              "flex items-center rounded-lg py-1.5",
+              THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+            )}
+          >
+            <span className="inline-flex size-4 shrink-0 items-center justify-center">
+              <TimerIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+            </span>
+            <SharedTooltipTrigger
+              render={<div className="min-w-0 flex-1" />}
+              label={
+                <>
+                  <p className="line-clamp-6 whitespace-pre-wrap" dir={textDirection(cron.prompt)}>
+                    {cron.prompt}
+                  </p>
+                  <p className="text-muted-foreground">
+                    <T>Set by the agent. It runs only while the agent's process is running.</T>
+                  </p>
+                </>
+              }
+              side="left"
+            >
+              <span
+                className="block truncate text-sm font-medium text-foreground/80"
+                dir={textDirection(cron.prompt)}
+              >
+                {cron.prompt}
+              </span>
+              <p className="truncate text-2xs text-muted-foreground">
+                <SessionCronScheduleLine cron={cron} timeZone={tasksQuery.data?.timeZone} />
+              </p>
+            </SharedTooltipTrigger>
           </li>
         ))}
       </ul>

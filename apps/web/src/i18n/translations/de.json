@@ -10596,9 +10596,11 @@
     }
   ],
   "768f1e16f55ea307": "pausiert",
+  "787286496fdb9016": "Einmalig",
   "ac242b57dbfa5259": "Geplante Aufgaben verwalten",
   "d93c0db04f4c8e46": "Automatisierung bearbeiten",
   "3fe420ed9b5bdb75": "Jetzt ausführen",
+  "9bf864253d51d4c9": "Vom Agenten festgelegt. Läuft nur, solange der Prozess des Agenten läuft.",
   "8fb82cd39825c13e": [
     "Automatisierungen konnten nicht geladen werden: ",
     {

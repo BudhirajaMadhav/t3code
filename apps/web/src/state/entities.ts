@@ -24,6 +24,7 @@ import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts";
 import type {
   EnvironmentId,
   OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ProviderSessionCron,
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2ThreadShell,
   NodeId,
@@ -200,6 +201,29 @@ export function useQuietThreadProjection(
   return useAtomValue(
     ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.quietThreadAtom(ref),
   );
+}
+
+const EMPTY_SESSION_CRONS: ReadonlyArray<OrchestrationV2ProviderSessionCron> = [];
+const selectActiveSessionCrons = (structure: EnvironmentThreadStructure | null) => {
+  const projection = structure?.projection;
+  const providerThread = projection?.providerThreads.find(
+    (thread) => thread.id === projection.thread.activeProviderThreadId,
+  );
+  if (providerThread?.sessionCrons === undefined) return EMPTY_SESSION_CRONS;
+  // The crons fire only while the process runs, and a server stop can leave the last list behind.
+  const session = projection?.providerSessions.find(
+    (candidate) => candidate.id === providerThread.providerSessionId,
+  );
+  return session === undefined || session.status === "stopped" || session.status === "error"
+    ? EMPTY_SESSION_CRONS
+    : providerThread.sessionCrons;
+};
+
+/** Cron jobs the thread's live agent process holds, such as Claude Code's CronCreate. */
+export function useActiveSessionCrons(
+  ref: ScopedThreadRef,
+): ReadonlyArray<OrchestrationV2ProviderSessionCron> {
+  return useAtomValue(environmentThreadDetails.quietThreadAtom(ref), selectActiveSessionCrons);
 }
 
 /** The detail's live visit mark, which the thread structure leaves out. */

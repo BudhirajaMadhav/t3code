@@ -10445,9 +10445,11 @@
     }
   ],
   "768f1e16f55ea307": "pausad",
+  "787286496fdb9016": "En gång",
   "ac242b57dbfa5259": "Hantera schemalagda uppgifter",
   "d93c0db04f4c8e46": "Redigera automatisering",
   "3fe420ed9b5bdb75": "Kör nu",
+  "9bf864253d51d4c9": "Satt av agenten. Körs bara medan agentens process körs.",
   "8fb82cd39825c13e": [
     "Kunde inte läsa in automatiseringar: ",
     {

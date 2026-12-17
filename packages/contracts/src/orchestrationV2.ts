@@ -1343,6 +1343,17 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
 );
 export type OrchestrationV2PendingBackgroundTask = typeof OrchestrationV2PendingBackgroundTask.Type;
 
+/** A cron job the provider process holds, such as one from Claude Code's CronCreate or /loop. */
+export const OrchestrationV2ProviderSessionCron = Schema.Struct({
+  id: Schema.String,
+  /** Cron expression in the provider host's local time zone. */
+  schedule: Schema.String,
+  /** False for a one-shot job that fires once. */
+  recurring: Schema.Boolean,
+  prompt: Schema.String,
+});
+export type OrchestrationV2ProviderSessionCron = typeof OrchestrationV2ProviderSessionCron.Type;
+
 export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   cursorStoreCwd: Schema.optional(TrimmedNonEmptyString),
   modelSelection: Schema.optional(ModelSelection),
@@ -1413,6 +1424,8 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   goal: Schema.optional(Schema.NullOr(OrchestrationV2ProviderGoal)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** Absent when none. They fire only while the provider process runs. */
+  sessionCrons: Schema.optionalKey(Schema.Array(OrchestrationV2ProviderSessionCron)),
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
 });

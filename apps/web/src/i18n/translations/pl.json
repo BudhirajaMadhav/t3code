@@ -11492,9 +11492,11 @@
     }
   ],
   "768f1e16f55ea307": "wstrzymane",
+  "787286496fdb9016": "Jednorazowo",
   "ac242b57dbfa5259": "Zarządzaj zaplanowanymi zadaniami",
   "d93c0db04f4c8e46": "Edytuj automatyzację",
   "3fe420ed9b5bdb75": "Uruchom teraz",
+  "9bf864253d51d4c9": "Ustawione przez agenta. Działa tylko wtedy, gdy działa proces agenta.",
   "8fb82cd39825c13e": [
     "Nie udało się wczytać automatyzacji: ",
     {

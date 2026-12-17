@@ -10521,9 +10521,11 @@
     }
   ],
   "768f1e16f55ea307": "pausada",
+  "787286496fdb9016": "Uma vez",
   "ac242b57dbfa5259": "Gerenciar tarefas agendadas",
   "d93c0db04f4c8e46": "Editar automação",
   "3fe420ed9b5bdb75": "Executar agora",
+  "9bf864253d51d4c9": "Definida pelo agente. Só é executada enquanto o processo do agente está em execução.",
   "8fb82cd39825c13e": [
     "Não foi possível carregar as automações: ",
     {

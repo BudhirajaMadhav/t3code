@@ -10480,9 +10480,11 @@
     }
   ],
   "768f1e16f55ea307": "en pausa",
+  "787286496fdb9016": "Una vez",
   "ac242b57dbfa5259": "Gestionar tareas programadas",
   "d93c0db04f4c8e46": "Editar automatización",
   "3fe420ed9b5bdb75": "Ejecutar ahora",
+  "9bf864253d51d4c9": "Configurada por el agente. Solo se ejecuta mientras el proceso del agente está en marcha.",
   "8fb82cd39825c13e": [
     "No se pudieron cargar las automatizaciones: ",
     {
