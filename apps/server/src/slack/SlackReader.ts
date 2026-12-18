@@ -24,7 +24,9 @@ import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  mcpToolCursor,
   mcpToolText,
+  parseSlackConversationRead,
   parseSlackThreadRead,
   parseSlackUserId,
   type SlackThreadRead,
@@ -34,6 +36,9 @@ const SLACK_SERVER = "claude.ai Slack";
 const SLACK_TOOL_PREFIX = "mcp__claude_ai_Slack__";
 const CONNECT_ATTEMPTS = 40;
 const CONNECT_POLL_MS = 500;
+// ponytail: past 500 new messages in one poll the oldest are skipped (the wake says so); keep a
+// gap cursor if a watched conversation ever moves that fast.
+const CONVERSATION_PAGE_LIMIT = 5;
 
 export class SlackReadError extends Schema.TaggedError<SlackReadError>()("SlackReadError", {
   detail: Schema.String,
@@ -51,6 +56,11 @@ export class SlackReader extends Context.Service<
       readonly threadTs: string;
       readonly oldest?: string | undefined;
     }) => Effect.Effect<SlackThreadRead, SlackReadError>;
+    /** Top-level messages after `oldest`, oldest first. `channelId` is the conversation's own id. */
+    readonly readConversation: (input: {
+      readonly channelId: string;
+      readonly oldest?: string | undefined;
+    }) => Effect.Effect<SlackThreadRead & { readonly channelId: string | null }, SlackReadError>;
     /** The Slack user the connector acts as; null when the profile has no id. */
     readonly readSelfUserId: Effect.Effect<string | null, SlackReadError>;
     /** Stops the CLI; the next read starts a new one. */
@@ -170,7 +180,7 @@ const make = Effect.gen(function* () {
         const text = mcpToolText(result);
         if (text === null) return yield* failure(`${tool} returned no text.`);
         if (Predicate.isObject(result) && result.isError === true) return yield* failure(text);
-        return text;
+        return { text, cursor: mcpToolCursor(result) };
       }).pipe(
         // One deadline for starting the CLI and the call, so a CLI that never answers frees the lock.
         Effect.timeoutOrElse({
@@ -185,7 +195,7 @@ const make = Effect.gen(function* () {
 
   return SlackReader.of({
     readThread: Effect.fn("SlackReader.readThread")(function* (input) {
-      const text = yield* call("slack_read_thread", {
+      const { text } = yield* call("slack_read_thread", {
         channel_id: input.channelId,
         message_ts: input.threadTs,
         ...(input.oldest === undefined ? {} : { oldest: input.oldest }),
@@ -197,8 +207,41 @@ const make = Effect.gen(function* () {
         read ?? (yield* failure(`Unreadable reply from slack_read_thread: ${text.slice(0, 200)}`))
       );
     }),
+    readConversation: Effect.fn("SlackReader.readConversation")(function* (input) {
+      // The connector pages newest first, so every page is read before any message counts as seen.
+      const pages: Array<SlackThreadRead & { readonly channelId: string | null }> = [];
+      let cursor: string | null = null;
+      do {
+        const page: { readonly text: string; readonly cursor: string | null } = yield* call(
+          "slack_read_channel",
+          {
+            channel_id: input.channelId,
+            ...(input.oldest === undefined ? {} : { oldest: input.oldest }),
+            ...(cursor === null ? {} : { cursor }),
+            limit: 100,
+            response_format: "detailed",
+          },
+        );
+        const read = parseSlackConversationRead(page.text);
+        if (read === null) {
+          return yield* failure(
+            `Unreadable reply from slack_read_channel: ${page.text.slice(0, 200)}`,
+          );
+        }
+        pages.push(read);
+        cursor = page.cursor;
+      } while (cursor !== null && pages.length < CONVERSATION_PAGE_LIMIT);
+      const [first] = pages;
+      return {
+        channelId: first?.channelId ?? null,
+        channelName: first?.channelName ?? null,
+        title: null,
+        replies: pages.toReversed().flatMap((page) => page.replies),
+        truncated: cursor !== null,
+      };
+    }),
     readSelfUserId: call("slack_read_user_profile", { response_format: "detailed" }).pipe(
-      Effect.map(parseSlackUserId),
+      Effect.map(({ text }) => parseSlackUserId(text)),
     ),
     close,
   });

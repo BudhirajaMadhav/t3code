@@ -3767,11 +3767,12 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     ...ThreadSlackThreadKey.fields,
     watching: Schema.Boolean,
-    /** Required to start: the newest reply now, so only later replies wake. */
+    /** Required to start: the newest message now, so only later messages wake. */
     baseline: Schema.optional(
       Schema.Struct({
         lastSeenTs: TrimmedNonEmptyString,
         selfUserId: Schema.NullOr(TrimmedNonEmptyString),
+        fromUserIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
       }),
     ),
   }),

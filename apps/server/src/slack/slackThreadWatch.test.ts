@@ -3,7 +3,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   evaluateSlackWatch,
+  mcpToolCursor,
   mcpToolText,
+  parseSlackConversationRead,
+  parseSlackConversationTarget,
   parseSlackThreadRead,
   parseSlackThreadUrl,
   parseSlackUserId,
@@ -45,6 +48,7 @@ const watch = (overrides: Partial<ThreadSlackThreadWatch> = {}): ThreadSlackThre
 const link = {
   url: "https://grid-z.enterprise.slack.com/archives/C0AT2U887TN/p1",
   channelName: "inch-prs",
+  threadTs: "1796997621.536459",
 };
 const reply = (ts: string, overrides: Partial<SlackReply> = {}): SlackReply => ({
   ts,
@@ -227,5 +231,133 @@ describe("evaluateSlackWatch", () => {
     expect(evaluateSlackWatch({ link, watch: watch({ failures: 2 }), read: read([]) })).toEqual({
       watch: watch({ failures: 0 }),
     });
+  });
+});
+
+// Shaped like the claude.ai Slack connector's detailed `slack_read_channel`; people and the Files line are made up.
+const CONVERSATION_READ = `Channel: DM (D0EXAMPLE1)
+
+=== Message from Asha Rao <asha@example.com> (U0DESIGNER) at 2026-12-16 12:59:01 IST === 
+Message TS: 1797406141.054899
+> Here is the new mock
+> Files: mock-v2.png
+
+=== Message from Pat Lee <pat@example.com> (U0826Q8MG3Y) at 2026-12-15 13:43:58 IST === 
+Message TS: 1797322438.044669
+> Can you share the mock?
+> *Sent using* <@U0BCB7S53A8|Claude>
+> Thread: 2 replies (latest: 2026-12-15 14:57:33 IST)`;
+
+const conversationLink = {
+  url: "https://slack.com/app_redirect?channel=D0EXAMPLE1",
+  channelName: null,
+  threadTs: null,
+};
+
+describe("parseSlackConversationTarget", () => {
+  it.each([
+    ["D0EXAMPLE1", "D0EXAMPLE1"],
+    ["U0826Q8MG3Y", "U0826Q8MG3Y"],
+    ["https://acme.slack.com/archives/C0AT2U887TN", "C0AT2U887TN"],
+    ["https://acme.slack.com/archives/D0EXAMPLE1/p1797406141054899", "D0EXAMPLE1"],
+    ["https://app.slack.com/client/T0123ABCD/C0AT2U887TN", "C0AT2U887TN"],
+  ])("reads %s as %s", (target, channelId) => {
+    expect(parseSlackConversationTarget(target)?.channelId).toBe(channelId);
+  });
+
+  it.each(["https://example.com/archives/C0AT2U887TN", "#general", "not a url"])(
+    "refuses %s",
+    (target) => {
+      expect(parseSlackConversationTarget(target)).toBeNull();
+    },
+  );
+});
+
+describe("parseSlackConversationRead", () => {
+  it("reads the DM's id and its messages oldest first, without thread and Claude lines", () => {
+    expect(parseSlackConversationRead(CONVERSATION_READ)).toEqual({
+      channelId: "D0EXAMPLE1",
+      channelName: null,
+      title: null,
+      replies: [
+        {
+          ts: "1797322438.044669",
+          authorId: SELF,
+          author: "Pat Lee",
+          time: "2026-12-15 13:43:58 IST",
+          text: "Can you share the mock?",
+          sentByClaude: true,
+        },
+        {
+          ts: "1797406141.054899",
+          authorId: "U0DESIGNER",
+          author: "Asha Rao",
+          time: "2026-12-16 12:59:01 IST",
+          text: "Here is the new mock\nFiles: mock-v2.png",
+          sentByClaude: false,
+        },
+      ],
+    });
+  });
+
+  it("reads a channel's name and an empty page", () => {
+    expect(parseSlackConversationRead("Channel: #inch-prs (C0AT2U887TN)\n\n")).toEqual({
+      channelId: "C0AT2U887TN",
+      channelName: "inch-prs",
+      title: null,
+      replies: [],
+    });
+    expect(parseSlackConversationRead("channel_not_found")).toBeNull();
+  });
+
+  it("reads the next-page cursor from pagination_info", () => {
+    const page = (pagination_info: string) => ({
+      content: [{ type: "text", text: JSON.stringify({ messages: "", pagination_info }) }],
+    });
+    expect(mcpToolCursor(page("To view the next page, use cursor: `bmV4dF90czox`\n"))).toBe(
+      "bmV4dF90czox",
+    );
+    expect(mcpToolCursor(page("There are no more messages available.\n"))).toBeNull();
+  });
+});
+
+describe("evaluateSlackWatch for a conversation", () => {
+  const conversationRead = parseSlackConversationRead(CONVERSATION_READ)!;
+
+  it("wakes on other people's messages, leaves out your own, and never ends on wakes", () => {
+    const step = evaluateSlackWatch({
+      link: conversationLink,
+      watch: watch({ lastSeenTs: "1797300000.000000", wakes: 50 }),
+      read: conversationRead,
+    });
+    expect(step?.watch).toMatchObject({ lastSeenTs: "1797406141.054899", wakes: 51 });
+    expect(step?.wake?.summary).toBe("1 new Slack message");
+    expect(step?.wake?.text).toContain(
+      "Asha Rao at 2026-12-16 12:59:01 IST:\nHere is the new mock",
+    );
+    expect(step?.wake?.text).toContain("mock-v2.png");
+    expect(step?.wake?.text).not.toContain("Can you share the mock?");
+    expect(step?.wake?.text).toContain("unwatch_slack_conversation");
+  });
+
+  it("wakes only on the chosen authors, but still moves past the others", () => {
+    expect(
+      evaluateSlackWatch({
+        link: conversationLink,
+        watch: watch({ lastSeenTs: "1797300000.000000", fromUserIds: ["U0SOMEONE"] }),
+        read: conversationRead,
+      }),
+    ).toEqual({
+      watch: watch({ lastSeenTs: "1797406141.054899", fromUserIds: ["U0SOMEONE"] }),
+    });
+  });
+
+  it("says so when the read could not reach the oldest new message", () => {
+    const step = evaluateSlackWatch({
+      link: conversationLink,
+      watch: watch({ lastSeenTs: "1797300000.000000" }),
+      read: { ...conversationRead, truncated: true },
+    });
+    expect(step?.wake?.text).toContain("More in the conversation");
   });
 });

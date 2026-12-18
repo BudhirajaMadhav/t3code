@@ -23315,6 +23315,7 @@
   "67dfeade671016a3": "Context popover",
   "1299693dd75f19cf": "composer context window usage breakdown limits cache expiry countdown",
   "49057424c797f97b": "Slack thread",
+  "476315bd9a6a57ab": "Slack conversation",
   "49b9761968146ee2": ["Open the Slack thread in ", ["channel"], ": ", ["title"]],
   "46ea80918c5601a6": "Stop watching the Slack thread",
   "2b14eb8c3d626202": "Watching: the agent wakes when someone replies. Click to stop.",

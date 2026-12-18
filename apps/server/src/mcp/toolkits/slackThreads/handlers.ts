@@ -2,6 +2,7 @@ import {
   CommandId,
   threadSlackThreadKeysEqual,
   type OrchestrationV2Command,
+  type ThreadSlackThreadKey,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -11,12 +12,18 @@ import * as Option from "effect/Option";
 
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as SlackReader from "../../../slack/SlackReader.ts";
-import { parseSlackThreadUrl } from "../../../slack/slackThreadWatch.ts";
+import {
+  parseSlackConversationTarget,
+  parseSlackThreadUrl,
+  slackConversationUrl,
+} from "../../../slack/slackThreadWatch.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { SlackThreadToolFailedError, SlackThreadUrlError, SlackThreadsToolkit } from "./tools.ts";
 
 const WATCH_NEXT = "End your turn. T3 Code wakes you when someone replies in the Slack thread.";
+const WATCH_CONVERSATION_NEXT =
+  "End your turn. T3 Code wakes you on each new message in the Slack conversation.";
 const failed = (detail: string) => new SlackThreadToolFailedError({ detail });
 
 const make = Effect.gen(function* () {
@@ -24,17 +31,15 @@ const make = Effect.gen(function* () {
   const reader = yield* SlackReader.SlackReader;
   const random = yield* SecureRandom.SecureRandom;
 
-  const resolve = Effect.fn("SlackThreadsToolkit.resolve")(function* (input: {
-    readonly url: string;
-    readonly threadId?: ThreadId | undefined;
-  }) {
+  const resolveKey = Effect.fn("SlackThreadsToolkit.resolveKey")(function* (
+    input: { readonly threadId?: ThreadId | undefined },
+    key: ThreadSlackThreadKey,
+  ) {
     const scope = yield* McpInvocationContext.requireMcpCapability("issues");
     const threadId = input.threadId ?? scope.thread?.threadId;
     if (threadId === undefined) {
       return yield* failed("Pass threadId: this MCP client is not running inside a T3 thread.");
     }
-    const key = parseSlackThreadUrl(input.url);
-    if (key === null) return yield* new SlackThreadUrlError({ url: input.url });
     const thread = yield* engine
       .getThreadShell(threadId)
       .pipe(Effect.mapError((cause) => failed(cause.message)));
@@ -45,6 +50,66 @@ const make = Effect.gen(function* () {
       threadSlackThreadKeysEqual(link, key),
     );
     return { scope, threadId, key, existing };
+  });
+
+  const resolve = Effect.fn("SlackThreadsToolkit.resolve")(function* (input: {
+    readonly url: string;
+    readonly threadId?: ThreadId | undefined;
+  }) {
+    const key = parseSlackThreadUrl(input.url);
+    if (key === null) return yield* new SlackThreadUrlError({ url: input.url });
+    return { ...(yield* resolveKey(input, key)), key };
+  });
+
+  const resolveConversation = Effect.fn("SlackThreadsToolkit.resolveConversation")(
+    function* (input: { readonly conversation: string; readonly threadId?: ThreadId | undefined }) {
+      const target = parseSlackConversationTarget(input.conversation);
+      if (target === null) return yield* new SlackThreadUrlError({ url: input.conversation });
+      const resolved = yield* resolveKey(input, { channelId: target.channelId, threadTs: null });
+      return { ...resolved, url: target.url };
+    },
+  );
+
+  const refuseSubagent = (scope: McpInvocationContext.McpInvocationScope) =>
+    scope.thread?.subagent === true
+      ? Effect.fail(
+          failed(
+            "This thread is a subagent, so it cannot watch Slack. Report back to your parent instead.",
+          ),
+        )
+      : Effect.void;
+
+  // Without your Slack id, other people's Claude-sent messages could not be told from yours.
+  const readSelfUserId = Effect.gen(function* () {
+    const selfUserId = yield* reader.readSelfUserId.pipe(
+      Effect.mapError((error) => failed(`Could not read your Slack profile: ${error.detail}`)),
+    );
+    if (selfUserId === null) {
+      return yield* failed(
+        "Could not read your Slack user id from your Slack profile. Call the watch tool again.",
+      );
+    }
+    return selfUserId;
+  });
+
+  const readConversationNow = (channelId: string, oldest: string) =>
+    reader
+      .readConversation({ channelId, oldest })
+      .pipe(
+        Effect.mapError((error) =>
+          failed(`Could not read the Slack conversation: ${error.detail}`),
+        ),
+      );
+
+  // Messages before now are old news, even past the first page of a long read.
+  const nowTs = Effect.map(
+    DateTime.now,
+    (now) => `${Math.floor(DateTime.toEpochMillis(now) / 1000)}.999999`,
+  );
+  // To the millisecond, so a message later in the same second still wakes.
+  const exactNowTs = Effect.map(DateTime.now, (now) => {
+    const millis = DateTime.toEpochMillis(now);
+    return `${Math.floor(millis / 1000)}.${String((millis % 1000) * 1000).padStart(6, "0")}`;
   });
 
   const newCommandId = Effect.map(random.uuidV4(), (uuid) =>
@@ -120,11 +185,7 @@ const make = Effect.gen(function* () {
     watch_slack_thread: writesThread((input) =>
       Effect.gen(function* () {
         const { scope, threadId, key, existing } = yield* resolve(input);
-        if (scope.thread?.subagent === true) {
-          return yield* failed(
-            "This thread is a subagent, so it cannot watch Slack threads. Report back to your parent instead.",
-          );
-        }
+        yield* refuseSubagent(scope);
         const identity = { channelId: key.channelId, threadTs: key.threadTs };
         if (existing?.watch !== undefined) {
           return { ...identity, watching: true, wasWatching: true, next: WATCH_NEXT };
@@ -135,17 +196,8 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.mapError((error) => failed(`Could not read the Slack thread: ${error.detail}`)),
           );
-        // Without your Slack id, other people's Claude-sent replies could not be told from yours.
-        const selfUserId = yield* reader.readSelfUserId.pipe(
-          Effect.mapError((error) => failed(`Could not read your Slack profile: ${error.detail}`)),
-        );
-        if (selfUserId === null) {
-          return yield* failed(
-            "Could not read your Slack user id from your Slack profile. Call watch_slack_thread again.",
-          );
-        }
-        // Replies before now are old news, even past the first page of a long thread.
-        const nowTs = `${Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1000)}.999999`;
+        const selfUserId = yield* readSelfUserId;
+        const now = yield* nowTs;
         const newestTs = read.replies.at(-1)?.ts;
         if (existing === undefined) {
           yield* dispatch({
@@ -165,7 +217,7 @@ const make = Effect.gen(function* () {
           ...identity,
           watching: true,
           baseline: {
-            lastSeenTs: newestTs !== undefined && newestTs > nowTs ? newestTs : nowTs,
+            lastSeenTs: newestTs !== undefined && newestTs > now ? newestTs : now,
             selfUserId,
           },
         });
@@ -176,6 +228,78 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const { threadId, key, existing } = yield* resolve(input);
         const identity = { channelId: key.channelId, threadTs: key.threadTs };
+        if (existing?.watch === undefined) {
+          return { ...identity, watching: false, wasWatching: false };
+        }
+        yield* dispatch({
+          type: "thread.slack-thread.watch",
+          commandId: yield* newCommandId,
+          threadId,
+          ...identity,
+          watching: false,
+        });
+        return { ...identity, watching: false, wasWatching: true };
+      }),
+    ),
+    watch_slack_conversation: writesThread((input) =>
+      Effect.gen(function* () {
+        const given = yield* resolveConversation(input);
+        yield* refuseSubagent(given.scope);
+        const now = yield* exactNowTs;
+        // The first read proves T3 Code can read it, and names a DM's own id for a user id.
+        const read = yield* readConversationNow(given.key.channelId, now);
+        const channelId = read.channelId ?? given.key.channelId;
+        const { threadId, existing } =
+          channelId === given.key.channelId
+            ? given
+            : yield* resolveKey(input, { channelId, threadTs: null });
+        const identity = { channelId, threadTs: null };
+        if (existing?.watch !== undefined) {
+          return { ...identity, watching: true, wasWatching: true, next: WATCH_CONVERSATION_NEXT };
+        }
+        const selfUserId = yield* readSelfUserId;
+        if (existing === undefined) {
+          yield* dispatch({
+            commandId: yield* newCommandId,
+            type: "thread.slack-thread.link",
+            threadId,
+            ...identity,
+            url: channelId === given.key.channelId ? given.url : slackConversationUrl(channelId),
+            title: null,
+            channelName: read.channelName,
+          });
+        }
+        const fromUserIds = input.fromUserIds?.length ? input.fromUserIds : undefined;
+        yield* dispatch({
+          commandId: yield* newCommandId,
+          type: "thread.slack-thread.watch",
+          threadId,
+          ...identity,
+          watching: true,
+          baseline: {
+            lastSeenTs: read.replies.at(-1)?.ts ?? now,
+            selfUserId,
+            ...(fromUserIds === undefined ? {} : { fromUserIds }),
+          },
+        });
+        return { ...identity, watching: true, wasWatching: false, next: WATCH_CONVERSATION_NEXT };
+      }),
+    ),
+    unwatch_slack_conversation: writesThread((input) =>
+      Effect.gen(function* () {
+        let resolved = yield* resolveConversation(input);
+        // A watch started from a user id is kept under the DM's own id.
+        if (resolved.existing === undefined && resolved.key.channelId.startsWith("U")) {
+          const read = yield* readConversationNow(resolved.key.channelId, yield* exactNowTs);
+          if (read.channelId !== null) {
+            resolved = {
+              ...resolved,
+              ...(yield* resolveKey(input, { channelId: read.channelId, threadTs: null })),
+            };
+          }
+        }
+        const { threadId, key, existing } = resolved;
+        const identity = { channelId: key.channelId, threadTs: null };
         if (existing?.watch === undefined) {
           return { ...identity, watching: false, wasWatching: false };
         }
