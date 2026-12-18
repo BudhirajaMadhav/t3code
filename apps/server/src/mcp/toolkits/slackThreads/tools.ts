@@ -1,4 +1,4 @@
-/** Fork: MCP tools to link and watch Slack threads on a T3 thread. */
+/** Fork: MCP tools to link and watch Slack threads and conversations on a T3 thread. */
 import {
   McpCapabilityUnavailableError,
   OrchestratorMcpFailure,
@@ -52,7 +52,15 @@ const SlackThreadInput = Schema.Struct({
   threadId: Schema.optional(ThreadId.annotate({ description: "Thread. Default: this thread." })),
 });
 
-const SlackThreadIdentity = { channelId: Schema.String, threadTs: Schema.String };
+const SlackConversationInput = Schema.Struct({
+  conversation: TrimmedNonEmptyString.annotate({
+    description:
+      "A channel or DM: its link, a message link in it, or its id (C…, G…, D…, or U… for a DM).",
+  }),
+  threadId: Schema.optional(ThreadId.annotate({ description: "Thread. Default: this thread." })),
+});
+
+const SlackThreadIdentity = { channelId: Schema.String, threadTs: Schema.NullOr(Schema.String) };
 
 export const LinkSlackThreadResult = Schema.Struct({
   ...SlackThreadIdentity,
@@ -130,9 +138,47 @@ const UnwatchSlackThreadTool = Tool.make("unwatch_slack_thread", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromSubagents);
 
+const WatchSlackConversationTool = Tool.make("watch_slack_conversation", {
+  description:
+    "Watch a whole Slack channel or DM for this thread: T3 wakes you with each new top-level message, not thread replies (use watch_slack_thread for those). Your own messages don't wake you. After this call, end your turn. The watch stays on until unwatch_slack_conversation.",
+  parameters: Schema.Struct({
+    ...SlackConversationInput.fields,
+    fromUserIds: Schema.optional(
+      Schema.Array(TrimmedNonEmptyString).annotate({
+        description: "Wake only on these Slack users' messages (U… ids). Default: anyone's.",
+      }),
+    ),
+  }),
+  success: WatchSlackThreadResult,
+  failure: SlackThreadToolError,
+  dependencies,
+})
+  .annotate(Tool.Title, "Watch Slack conversation")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromSubagents);
+
+const UnwatchSlackConversationTool = Tool.make("unwatch_slack_conversation", {
+  description: "Stop watching a Slack channel or DM for this thread. It stays linked.",
+  parameters: SlackConversationInput,
+  success: WatchSlackThreadResult,
+  failure: SlackThreadToolError,
+  dependencies,
+})
+  .annotate(Tool.Title, "Stop watching Slack conversation")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromSubagents);
+
 export const SlackThreadsToolkit = Toolkit.make(
   LinkSlackThreadTool,
   UnlinkSlackThreadTool,
   WatchSlackThreadTool,
   UnwatchSlackThreadTool,
+  WatchSlackConversationTool,
+  UnwatchSlackConversationTool,
 );

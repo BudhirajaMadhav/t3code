@@ -1,4 +1,7 @@
-/** Fork: polls watched Slack threads every two minutes and wakes their threads on new replies. */
+/**
+ * Fork: polls watched Slack threads and conversations every two minutes and wakes their threads
+ * on new messages.
+ */
 import {
   CommandId,
   isProviderNativeSubagentThread,
@@ -93,20 +96,26 @@ const make = Effect.gen(function* () {
     if (endsWatch(thread)) return yield* record(thread.id, link, watch, { watch: null });
     // A move in progress may still come back; the next sweep decides.
     if (thread.handoff?.state === "departing") return;
-    const read = yield* reader
-      .readThread({ channelId: link.channelId, threadTs: link.threadTs, oldest: watch.lastSeenTs })
-      .pipe(
-        Effect.catchTags({
-          SlackReadError: (error) =>
-            Effect.logWarning("slack thread watch read failed", {
-              threadId: thread.id,
-              failures: watch.failures + 1,
-              detail: error.detail,
-            }).pipe(Effect.as({ failure: error.detail })),
-        }),
-      );
+    const read = yield* (
+      link.threadTs === null
+        ? reader.readConversation({ channelId: link.channelId, oldest: watch.lastSeenTs })
+        : reader.readThread({
+            channelId: link.channelId,
+            threadTs: link.threadTs,
+            oldest: watch.lastSeenTs,
+          })
+    ).pipe(
+      Effect.catchTags({
+        SlackReadError: (error) =>
+          Effect.logWarning("slack thread watch read failed", {
+            threadId: thread.id,
+            failures: watch.failures + 1,
+            detail: error.detail,
+          }).pipe(Effect.as({ failure: error.detail })),
+      }),
+    );
     const step = evaluateSlackWatch({
-      link: { url: link.url, channelName: link.channelName },
+      link: { url: link.url, channelName: link.channelName, threadTs: link.threadTs },
       watch,
       read,
     });

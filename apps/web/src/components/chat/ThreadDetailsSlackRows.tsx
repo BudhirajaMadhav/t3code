@@ -27,7 +27,7 @@ function LinkedSlackThreadRow({
   const unlink = useAtomCommand(threadEnvironment.unlinkSlackThread, { reportFailure: true });
   const key = { threadId: threadRef.threadId, channelId: link.channelId, threadTs: link.threadTs };
   const channel = link.channelName === null ? "Slack" : `#${link.channelName}`;
-  const title = link.title ?? gt`Slack thread`;
+  const title = link.title ?? (link.threadTs === null ? gt`Slack conversation` : gt`Slack thread`);
   return (
     <div className="flex min-w-0 items-center gap-0.5">
       <a

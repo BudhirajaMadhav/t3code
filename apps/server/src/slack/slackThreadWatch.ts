@@ -1,8 +1,9 @@
 /**
- * Fork: pure logic for watched Slack threads. The claude.ai Slack connector answers in text, so
- * this parses its `response_format: "detailed"` thread read and decides what a poll records.
+ * Fork: pure logic for watched Slack threads and conversations. The claude.ai Slack connector
+ * answers in text, so this parses its `response_format: "detailed"` reads and decides what a poll
+ * records.
  */
-import type { ThreadSlackThreadKey, ThreadSlackThreadWatch } from "@t3tools/contracts";
+import type { ThreadSlackThreadWatch } from "@t3tools/contracts";
 import * as Predicate from "effect/Predicate";
 
 const SLACK_WATCH_WAKE_LIMIT = 10;
@@ -23,7 +24,10 @@ export interface SlackReply {
 export interface SlackThreadRead {
   readonly channelName: string | null;
   readonly title: string | null;
+  /** Oldest first. A conversation read lists its top-level messages here. */
   readonly replies: ReadonlyArray<SlackReply>;
+  /** The read stopped before the oldest new message, so the wake says some are not shown. */
+  readonly truncated?: boolean;
 }
 
 export type SlackWatchStep = {
@@ -38,7 +42,7 @@ export type SlackWatchStep = {
 /** A permalink to the thread's root or to one of its replies; null for anything else. */
 export function parseSlackThreadUrl(
   url: string,
-): (ThreadSlackThreadKey & { readonly url: string }) | null {
+): { readonly channelId: string; readonly threadTs: string; readonly url: string } | null {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -59,6 +63,38 @@ export function parseSlackThreadUrl(
     url,
   };
 }
+
+/**
+ * A channel or DM: any of its links (a message permalink counts as its conversation), or a bare
+ * channel id. A user id stands for the DM with that user until the first read names its id.
+ */
+export function parseSlackConversationTarget(
+  target: string,
+): { readonly channelId: string; readonly url: string } | null {
+  const bare = /^[CGDUW][A-Z0-9]{6,}$/.test(target) ? target : null;
+  if (bare !== null) return { channelId: bare, url: slackConversationUrl(bare) };
+  let parsed: URL;
+  try {
+    parsed = new URL(target);
+  } catch {
+    return null;
+  }
+  if (!parsed.hostname.endsWith(".slack.com")) return null;
+  const match = /^\/(?:archives|client\/[TE][A-Z0-9]+)\/([CGD][A-Z0-9]+)(?:\/|$)/.exec(
+    parsed.pathname,
+  );
+  return match?.[1] === undefined ? null : { channelId: match[1], url: target };
+}
+
+export const slackConversationUrl = (channelId: string) =>
+  `https://slack.com/app_redirect?channel=${channelId}`;
+
+const tsParts = (ts: string) => ts.split(".").map((part) => Number(part));
+const tsAfter = (a: string, b: string) => {
+  const [aSeconds = 0, aMicros = 0] = tsParts(a);
+  const [bSeconds = 0, bMicros = 0] = tsParts(b);
+  return aSeconds !== bSeconds ? aSeconds > bSeconds : aMicros > bMicros;
+};
 
 const cleanSlackMarkup = (line: string) =>
   line
@@ -116,6 +152,62 @@ export function parseSlackThreadRead(text: string): SlackThreadRead | null {
   };
 }
 
+const CONVERSATION_MESSAGE_HEADER = /^=== Message from (.+) at (.+?) ===[ \t]*$/m;
+
+/** A `slack_read_channel` page: top-level messages, which the connector lists newest first. */
+export function parseSlackConversationRead(
+  text: string,
+): (SlackThreadRead & { readonly channelId: string | null }) | null {
+  const channel = /^Channel: (?:#(\S+)|DM|.*?) \(([CGD][A-Z0-9]+)\)/m.exec(text);
+  if (channel === null) return null;
+  const parts = text.split(new RegExp(CONVERSATION_MESSAGE_HEADER.source, "m"));
+  const replies: Array<SlackReply> = [];
+  // split() with two groups yields [preamble, from, time, body, from, time, body, ...].
+  for (let index = 1; index + 2 < parts.length; index += 3) {
+    const from = parts[index] ?? "Someone";
+    const time = parts[index + 1] ?? "";
+    const body = parts[index + 2] ?? "";
+    const ts = /^Message TS: (\d+\.\d+)$/m.exec(body)?.[1];
+    if (ts === undefined) continue;
+    const lines = quotedLines(body);
+    replies.push({
+      ts,
+      authorId: /\(([UBW][A-Z0-9]+)\)\s*$/.exec(from)?.[1] ?? null,
+      author: from.replace(/\s*<[^>]*>/, "").replace(/\s*\([UBW][A-Z0-9]+\)\s*$/, ""),
+      time,
+      text: lines
+        .filter(
+          (line) =>
+            !CLAUDE_SENT_MARKER.test(line) &&
+            !line.startsWith("Reactions: ") &&
+            !line.startsWith("Thread: "),
+        )
+        .join("\n")
+        .trim(),
+      sentByClaude: lines.some((line) => CLAUDE_SENT_MARKER.test(line)),
+    });
+  }
+  replies.sort((a, b) => (tsAfter(a.ts, b.ts) ? 1 : tsAfter(b.ts, a.ts) ? -1 : 0));
+  return { channelId: channel[2] ?? null, channelName: channel[1] ?? null, title: null, replies };
+}
+
+/** The connector's next-page cursor, which it puts in `pagination_info` beside the messages. */
+export function mcpToolCursor(result: unknown): string | null {
+  if (!Predicate.isObject(result) || !Array.isArray(result.content)) return null;
+  for (const entry of result.content as Array<unknown>) {
+    if (!Predicate.isObject(entry) || typeof entry.text !== "string") continue;
+    try {
+      const parsed: unknown = JSON.parse(entry.text);
+      if (Predicate.isObject(parsed) && typeof parsed.pagination_info === "string") {
+        return /cursor: `([^`]+)`/.exec(parsed.pagination_info)?.[1] ?? null;
+      }
+    } catch {
+      // Plain text has no cursor.
+    }
+  }
+  return null;
+}
+
 /** The text a connector tool returned; it wraps its answer in JSON as `messages` or `result`. */
 export function mcpToolText(result: unknown): string | null {
   if (!Predicate.isObject(result) || !Array.isArray(result.content)) return null;
@@ -138,20 +230,20 @@ export function mcpToolText(result: unknown): string | null {
 export const parseSlackUserId = (text: string): string | null =>
   /^User ID: ([UW][A-Z0-9]+)$/m.exec(text)?.[1] ?? null;
 
-const tsParts = (ts: string) => ts.split(".").map((part) => Number(part));
-const tsAfter = (a: string, b: string) => {
-  const [aSeconds = 0, aMicros = 0] = tsParts(a);
-  const [bSeconds = 0, bMicros = 0] = tsParts(b);
-  return aSeconds !== bSeconds ? aSeconds > bSeconds : aMicros > bMicros;
-};
-
 export function evaluateSlackWatch(input: {
-  readonly link: { readonly url: string; readonly channelName: string | null };
+  readonly link: {
+    readonly url: string;
+    readonly channelName: string | null;
+    readonly threadTs: string | null;
+  };
   readonly watch: ThreadSlackThreadWatch;
   readonly read: SlackThreadRead | { readonly failure: string };
 }): SlackWatchStep | null {
   const { link, watch, read } = input;
   const channel = link.channelName === null ? null : `#${link.channelName}`;
+  const conversation = link.threadTs === null;
+  const what = conversation ? "Slack conversation" : "Slack thread";
+  const watchTool = conversation ? "watch_slack_conversation" : "watch_slack_thread";
   if ("failure" in read) {
     const failures = watch.failures + 1;
     if (failures < SLACK_WATCH_FAILURE_LIMIT) return { watch: { ...watch, failures } };
@@ -159,8 +251,8 @@ export function evaluateSlackWatch(input: {
       watch: null,
       wake: {
         outcome: "failed",
-        summary: `Stopped watching ${channel ?? "a Slack thread"}: could not read it`,
-        text: `T3 Code stopped watching the Slack thread ${link.url} because it could not read it ${SLACK_WATCH_FAILURE_LIMIT} times in a row (last error: ${read.failure}). Check it with your Slack tool, and call watch_slack_thread again if you still need it.`,
+        summary: `Stopped watching ${channel ?? `a ${what}`}: could not read it`,
+        text: `T3 Code stopped watching the ${what} ${link.url} because it could not read it ${SLACK_WATCH_FAILURE_LIMIT} times in a row (last error: ${read.failure}). Check it with your Slack tool, and call ${watchTool} again if you still need it.`,
       },
     };
   }
@@ -171,19 +263,22 @@ export function evaluateSlackWatch(input: {
     (latest, reply) => (tsAfter(reply.ts, latest) ? reply.ts : latest),
     watch.lastSeenTs,
   );
+  const from = watch.fromUserIds;
   const visible = newer.filter(
     (reply) =>
-      !(reply.sentByClaude && (watch.selfUserId === null || reply.authorId === watch.selfUserId)),
+      !(reply.sentByClaude && (watch.selfUserId === null || reply.authorId === watch.selfUserId)) &&
+      (from === undefined || (reply.authorId !== null && from.includes(reply.authorId))),
   );
   if (visible.length === 0) return { watch: { ...watch, lastSeenTs, failures: 0 } };
 
   const wakes = watch.wakes + 1;
-  const ended = wakes >= SLACK_WATCH_WAKE_LIMIT;
-  const header = `New replies in the Slack thread ${link.url}${channel === null ? "" : ` (${channel})`}, which T3 Code is watching for you:`;
+  // A conversation watch is asked for until unwatched; a thread watch ends after a few wakes.
+  const ended = !conversation && wakes >= SLACK_WATCH_WAKE_LIMIT;
+  const header = `New ${conversation ? "messages" : "replies"} in the ${what} ${link.url}${channel === null ? "" : ` (${channel})`}, which T3 Code is watching for you:`;
   const footer = ended
     ? `T3 Code stopped watching this thread after ${SLACK_WATCH_WAKE_LIMIT} wakes. Call watch_slack_thread again if you still need it. Reply in Slack with your Slack tool if a reply is needed.`
-    : "The watch stays on: do not call watch_slack_thread again. Reply in Slack with your Slack tool if a reply is needed.";
-  const more = "\n\n(More in the thread: read it with your Slack tool.)";
+    : `The watch stays on: do not call ${watchTool} again.${conversation ? " Call unwatch_slack_conversation when you no longer need it." : ""} Reply in Slack with your Slack tool if a reply is needed.`;
+  const more = `\n\n(More in the ${conversation ? "conversation" : "thread"}: read it with your Slack tool.)`;
   const budget = SLACK_WAKE_TEXT_LIMIT - header.length - footer.length - more.length - 4;
   const blocks: Array<string> = [];
   let used = 0;
@@ -199,12 +294,16 @@ export function evaluateSlackWatch(input: {
     blocks.push(block);
     used += block.length + 2;
   }
+  if (read.truncated === true) cut = true;
   const count = visible.length;
+  const noun = conversation
+    ? `message${count === 1 ? "" : "s"}`
+    : `repl${count === 1 ? "y" : "ies"}`;
   return {
     watch: ended ? null : { ...watch, lastSeenTs, wakes, failures: 0 },
     wake: {
       outcome: "updated",
-      summary: `${count} new Slack repl${count === 1 ? "y" : "ies"}${channel === null ? "" : ` in ${channel}`}`,
+      summary: `${count} new Slack ${noun}${channel === null ? "" : ` in ${channel}`}`,
       text: `${header}\n\n${blocks.join("\n\n")}${cut ? more : ""}\n\n${footer}`,
     },
   };

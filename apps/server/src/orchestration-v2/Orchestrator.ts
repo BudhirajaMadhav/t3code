@@ -6190,6 +6190,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     startedAt: DateTime.formatIso(now),
                     lastSeenTs: command.baseline.lastSeenTs,
                     selfUserId: command.baseline.selfUserId,
+                    ...(command.baseline.fromUserIds === undefined
+                      ? {}
+                      : { fromUserIds: command.baseline.fromUserIds }),
                     wakes: 0,
                     failures: 0,
                   },

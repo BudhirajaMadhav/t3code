@@ -428,8 +428,8 @@ function slackThreadWatchTasks(
       ? []
       : [
           {
-            taskId: `slack-thread-watch:${link.channelId}/${link.threadTs}`,
-            description: `Watching Slack thread #${link.channelName ?? link.channelId}`,
+            taskId: `slack-thread-watch:${link.channelId}/${link.threadTs ?? "conversation"}`,
+            description: `Watching Slack ${link.threadTs === null ? "conversation" : "thread"} #${link.channelName ?? link.channelId}`,
             kind: "monitor" as const,
             awaited: true as const,
           },
