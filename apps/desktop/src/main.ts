@@ -128,6 +128,7 @@ const layerDesktopSshEnvironment = Layer.unwrap(
           ),
         ),
       ),
+      preferredPortsPath: environment.path.join(environment.stateDir, "ssh-tunnel-ports.json"),
     });
   }),
 );

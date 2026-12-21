@@ -121,7 +121,13 @@ export interface SshEnvironmentManagerOptions {
   readonly resolveCliRunner?: Effect.Effect<RemoteT3RunnerOptions>;
   // Identifies this install to the remote across edits of a connection; null when unknown.
   readonly resolveLauncherId?: Effect.Effect<string | null>;
+  // A linked environment stores a tunnel's address, so its local port must survive restarts.
+  readonly preferredPortsPath?: string;
 }
+
+const PreferredPortsJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Int));
+const decodePreferredPorts = Schema.decodeUnknownEffect(PreferredPortsJson);
+const encodePreferredPorts = Schema.encodeEffect(PreferredPortsJson);
 
 interface SshTunnelEntry {
   readonly key: string;
@@ -1933,6 +1939,32 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
   const targetLocks = yield* KeyedLock.make<string>();
   const authSecrets = new Map<string, string>();
   const resolveLauncherId = options.resolveLauncherId ?? Effect.succeed(null);
+  const preferredPortsPath = options.preferredPortsPath;
+  // A missing or unreadable file only costs a fresh port.
+  const loadPreferredPorts = yield* Effect.cached(
+    preferredPortsPath === undefined
+      ? Effect.void
+      : FileSystem.FileSystem.pipe(
+          Effect.flatMap((fileSystem) => fileSystem.readFileString(preferredPortsPath)),
+          Effect.flatMap(decodePreferredPorts),
+          Effect.map((stored) => {
+            for (const [key, port] of Object.entries(stored)) {
+              if (!preferredPorts.has(key)) preferredPorts.set(key, port);
+            }
+          }),
+          Effect.ignore,
+        ),
+  );
+  const rememberPort = Effect.fn("ssh/tunnel.rememberPort")(function* (key: string, port: number) {
+    if (preferredPorts.get(key) === port) return;
+    preferredPorts.set(key, port);
+    if (preferredPortsPath === undefined) return;
+    const fileSystem = yield* FileSystem.FileSystem;
+    yield* encodePreferredPorts(Object.fromEntries(preferredPorts)).pipe(
+      Effect.flatMap((json) => fileSystem.writeFileString(preferredPortsPath, json)),
+      Effect.ignore({ log: "Warn" }),
+    );
+  });
 
   // Keep one lock per target so reconnect cannot reuse a server while stop is pending.
   const withTargetLock = Effect.fn("ssh/tunnel.withTargetLock")(function* <A, E, R>(
@@ -2144,6 +2176,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       remotePort,
       remoteServerKind: remoteLaunch.remoteServerKind,
     });
+    yield* loadPreferredPorts;
     const localPort = yield* reserveLocalTunnelPort(preferredPorts.get(input.key));
     const httpBaseUrl = `http://127.0.0.1:${localPort}/`;
     const wsBaseUrl = `ws://127.0.0.1:${localPort}/`;
@@ -2186,7 +2219,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       },
     }).pipe(Effect.onError(() => Scope.close(entryScope, Exit.void).pipe(Effect.ignore)));
     tunnels.set(input.key, tunnelEntry);
-    preferredPorts.set(input.key, localPort);
+    yield* rememberPort(input.key, localPort);
     const spawnerService = yield* ChildProcessSpawner.ChildProcessSpawner;
     const digestService = yield* Digest.Digest;
     const fileSystemService = yield* FileSystem.FileSystem;
@@ -2468,7 +2501,6 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
             yield* closeTunnelEntry(entry);
           }).pipe(Effect.uninterruptible);
         }
-        preferredPorts.delete(key);
         const launcherId = yield* resolveLauncherId;
         yield* runWithSshAuth({
           key,

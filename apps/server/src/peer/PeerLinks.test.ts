@@ -308,7 +308,7 @@ it.effect("lists a peer asleep at every address as unreachable within one probe 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-/** The served peer's address under a host name that is not this machine's own `localhost`. */
+/** The served peer's address under a host name, which a call looks up. */
 const byHostName = (peer: ServedPeer) => peer.url.replace("127.0.0.1", "localhost.");
 
 const LOOPBACK = [{ address: "127.0.0.1", family: 4 }];
@@ -604,17 +604,8 @@ it.effect(
           access: "auto",
           expectedEnvironmentId: box.environmentId,
         });
+        // At a loopback address, as through a desktop's SSH tunnel.
         expect(linked).toMatchObject({ environmentId: box.environmentId, urls: [b.url] });
-        // A picked machine is never linked at this machine's own loopback.
-        const own = yield* a.links
-          .link({
-            url: b.url.replace("127.0.0.1", "localhost"),
-            pairingCode: pairing.credential,
-            access: "auto",
-            expectedEnvironmentId: box.environmentId,
-          })
-          .pipe(Effect.flip);
-        expect(own.message).toContain("is this machine");
         yield* probe(a);
         expect(yield* linkedSessions(impostor)).toEqual([]);
         expect(yield* Ref.get(impostor.bearers)).toEqual([]);

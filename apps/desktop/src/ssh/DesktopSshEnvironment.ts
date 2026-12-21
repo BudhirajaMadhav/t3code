@@ -78,10 +78,7 @@ export class DesktopSshEnvironment extends Context.Service<
   }
 >()("@t3tools/desktop/ssh/DesktopSshEnvironment") {}
 
-export interface DesktopSshEnvironmentLayerOptions {
-  readonly resolveCliRunner?: Effect.Effect<SshTunnel.RemoteT3RunnerOptions>;
-  readonly resolveLauncherId?: Effect.Effect<string | null>;
-}
+export type DesktopSshEnvironmentLayerOptions = SshTunnel.SshEnvironmentManagerOptions;
 
 export const resolveDesktopSshCliRunner = (
   environment: DesktopEnvironment.DesktopEnvironment["Service"],
@@ -219,14 +216,5 @@ export const make = Effect.gen(function* () {
 
 export const layer = (options: DesktopSshEnvironmentLayerOptions = {}) =>
   Layer.effect(DesktopSshEnvironment, make).pipe(
-    Layer.provide(
-      SshTunnel.SshEnvironmentManager.layer({
-        ...(options.resolveCliRunner === undefined
-          ? {}
-          : { resolveCliRunner: options.resolveCliRunner }),
-        ...(options.resolveLauncherId === undefined
-          ? {}
-          : { resolveLauncherId: options.resolveLauncherId }),
-      }),
-    ),
+    Layer.provide(SshTunnel.SshEnvironmentManager.layer(options)),
   );

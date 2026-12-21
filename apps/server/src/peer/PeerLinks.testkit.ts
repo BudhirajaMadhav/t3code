@@ -212,8 +212,6 @@ export const layerLinkingEnvironment = <E = never>(
     Layer.provideMerge(database),
     Layer.provideMerge(secrets),
     Layer.provide(FetchHttpClient.layer),
-    // Peers here are served on 127.0.0.1, so only `localhost` stands for this machine.
-    Layer.provide(Layer.succeed(PeerLinks.LoopbackHost, (host) => host === "localhost")),
     // Services that act for this environment, such as delegation, name it too.
     Layer.provideMerge(
       Layer.succeed(ServerEnvironment.ServerEnvironment, {

@@ -697,6 +697,59 @@ describe("ssh tunnel scripts", () => {
     }),
   );
 
+  it.effect("keeps the local port across app restarts and disconnects", () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-ssh-ports-"));
+    return Effect.gen(function* () {
+      let reservations = 0;
+      const spawner = ChildProcessSpawner.make((command) => {
+        const args = commandArgs(command);
+        if (args.includes("-G")) {
+          return Effect.succeed(
+            makeSuccessfulProcess(`hostname 127.0.0.1\nuser developer\nport 22\n`),
+          );
+        }
+        if (args.includes("-N")) return Effect.succeed(makeRunningProcess(() => undefined));
+        return Effect.succeed(makeSuccessfulProcess('{"remotePort":3773}\n'));
+      });
+      // A fresh manager, as after the app restarts.
+      const freshManager = () =>
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Layer.succeed(HttpClient.HttpClient, testHttpClient),
+          Layer.succeed(
+            NetService.NetService,
+            NetService.NetService.of({
+              ...testNetService,
+              reserveLoopbackPort: () => Effect.sync(() => 41_773 + reservations++),
+            }),
+          ),
+          SshAuth.SshPasswordPrompt.disabledLayer,
+          SshTunnel.SshEnvironmentManager.layer({
+            resolveCliRunner: Effect.succeed(ARCHIVE),
+            preferredPortsPath: NodePath.join(root, "ports.json"),
+          }),
+        );
+      const target = { alias: "devbox", hostname: "devbox", username: null, port: null };
+      const ensured = SshTunnel.SshEnvironmentManager.use((manager) =>
+        manager.ensureEnvironment(target),
+      ).pipe(Effect.map((bootstrap) => bootstrap.httpBaseUrl));
+      const first = yield* ensured.pipe(Effect.provide(freshManager()), Effect.scoped);
+      const urls = yield* Effect.gen(function* () {
+        const restarted = yield* ensured;
+        yield* SshTunnel.SshEnvironmentManager.use((manager) =>
+          manager.disconnectEnvironment(target),
+        );
+        return [first, restarted, yield* ensured];
+      }).pipe(Effect.provide(freshManager()), Effect.scoped);
+      assert.deepStrictEqual(urls, Array(3).fill("http://127.0.0.1:41773/"));
+      assert.strictEqual(reservations, 1);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true }))),
+    );
+  });
+
   it.effect("fails with a readiness error when ssh never connects", () =>
     Effect.gen(function* () {
       const tunnelSpawned = yield* Deferred.make<void>();

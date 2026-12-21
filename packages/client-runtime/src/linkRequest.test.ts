@@ -4,7 +4,12 @@ import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
 import { BearerConnectionProfile } from "./connection/catalog.ts";
-import { BearerConnectionTarget, RelayConnectionTarget } from "./connection/model.ts";
+import {
+  BearerConnectionTarget,
+  PrimaryConnectionTarget,
+  RelayConnectionTarget,
+  SshConnectionTarget,
+} from "./connection/model.ts";
 import type { EnvironmentPresentation } from "./connection/presentation.ts";
 import type { RelayDiscoveredEnvironment } from "./relay/discovery.ts";
 import {
@@ -185,6 +190,58 @@ describe("linkableMachines", () => {
         urls: [],
       },
     ]);
+  });
+
+  it("reaches a machine over this device's SSH tunnel only from this device's own environment", () => {
+    const withTarget = (
+      environment: ReturnType<typeof presentation>,
+      target: PrimaryConnectionTarget | SshConnectionTarget,
+    ) => ({ ...environment, entry: { ...environment.entry, target } });
+    const here = withTarget(
+      presentation("environment-here", "Here"),
+      new PrimaryConnectionTarget({
+        environmentId: EnvironmentId.make("environment-here"),
+        label: "Here",
+        httpBaseUrl: "http://127.0.0.1:3773",
+        wsBaseUrl: "ws://127.0.0.1:3773",
+      }),
+    );
+    const vps = presentation("environment-vps", "VPS", { saved: ["https://vps.ts.net"] });
+    const sshTarget = new SshConnectionTarget({
+      environmentId: EnvironmentId.make("environment-box"),
+      label: "Box",
+      connectionId: "box-ssh",
+    });
+    const box = withTarget(presentation("environment-box", "Box"), sshTarget);
+    const prepared = new Map([
+      [
+        box.environmentId,
+        {
+          environmentId: box.environmentId,
+          label: "Box",
+          httpBaseUrl: "http://127.0.0.1:41773/",
+          socketUrl: "ws://127.0.0.1:41773/ws",
+          httpAuthorization: null,
+          target: sshTarget,
+        },
+      ],
+    ]);
+    const boxUrls = (
+      threadEnvironmentId: EnvironmentId,
+      environments: ReadonlyArray<ReturnType<typeof presentation>>,
+    ) =>
+      linkableMachines({
+        environments,
+        threadEnvironmentId,
+        links: [],
+        connect: new Map(),
+        prepared,
+      }).find((machine) => machine.environmentId === box.environmentId)?.urls;
+    expect(boxUrls(here.environmentId, [here, vps, box])).toEqual(["http://127.0.0.1:41773/"]);
+    // From another machine, this device's loopback names that machine instead.
+    expect(boxUrls(vps.environmentId, [here, vps, box])).toEqual([]);
+    const offline = { ...box, connection: { ...box.connection, phase: "offline" as const } };
+    expect(boxUrls(here.environmentId, [here, vps, offline])).toEqual([]);
   });
 
   it("reaches a machine saved only over T3 Connect at its Connect address", () => {

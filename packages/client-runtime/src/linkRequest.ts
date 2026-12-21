@@ -18,6 +18,7 @@ import {
   type EnvironmentConnectionPresentation,
   type EnvironmentPresentation,
 } from "./connection/presentation.ts";
+import type { PreparedConnection } from "./connection/model.ts";
 import { connectionRoutes, routeHttpBaseUrl } from "./connection/routes.ts";
 import type { RelayDiscoveredEnvironment } from "./relay/discovery.ts";
 import { mFallback, msg } from "gt-i18n";
@@ -97,10 +98,9 @@ export interface LinkableMachine {
     readonly connection: EnvironmentConnectionPresentation;
   } | null;
   /**
-   * Where the client knows it answers, most preferred first: the addresses it
-   * reports, then its saved routes, then its T3 Connect address. The server
-   * keeps only those that answer as this machine. Empty for a machine reached
-   * only over SSH or loopback, which name this client's device.
+   * Where the client knows it answers, most preferred first: reported, saved, then T3 Connect.
+   * Loopback names this device, so the only one kept is this device's live SSH tunnel, offered
+   * only when the linking environment runs here too. The server keeps those that answer as it.
    */
   readonly urls: ReadonlyArray<string>;
 }
@@ -125,10 +125,25 @@ export function linkableMachines(input: {
   readonly threadEnvironmentId: EnvironmentId | null;
   readonly links: ReadonlyArray<Pick<PeerLinkSummary, "environmentId" | "status">>;
   readonly connect: ReadonlyMap<string, RelayDiscoveredEnvironment>;
+  /** This client's live connections, whose SSH tunnels the linking environment can use. */
+  readonly prepared?: ReadonlyMap<EnvironmentId, PreparedConnection>;
 }): ReadonlyArray<LinkableMachine> {
   const linkedIds = new Set(
     input.links.flatMap((link) => (link.status === "expired" ? [] : [link.environmentId])),
   );
+  const linkingHere = input.environments.some(
+    (environment) =>
+      environment.environmentId === input.threadEnvironmentId &&
+      environment.entry.target._tag === "PrimaryConnectionTarget",
+  );
+  const sshTunnel = (environment: EnvironmentPresentation & { environmentId: EnvironmentId }) => {
+    const prepared = input.prepared?.get(environment.environmentId);
+    return linkingHere &&
+      environment.connection.phase === "connected" &&
+      prepared?.target._tag === "SshConnectionTarget"
+      ? [prepared.httpBaseUrl]
+      : [];
+  };
   const saved = input.environments
     .filter((environment) => environment.environmentId !== input.threadEnvironmentId)
     .map((environment) => {
@@ -154,7 +169,9 @@ export function linkableMachines(input: {
             ...routes,
             ...(connect === undefined ? [] : [connect.httpBaseUrl]),
           ]),
-        ].filter((url) => !isLoopbackUrl(url)),
+        ]
+          .filter((url) => !isLoopbackUrl(url))
+          .concat(sshTunnel(environment)),
       };
     });
   const savedIds = new Set<string>(saved.map((machine) => machine.environmentId));
