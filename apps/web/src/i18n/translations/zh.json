@@ -21884,5 +21884,33 @@
   "49b9761968146ee2": ["Open the Slack thread in ", ["channel"], ": ", ["title"]],
   "46ea80918c5601a6": "Stop watching the Slack thread",
   "2b14eb8c3d626202": "Watching: the agent wakes when someone replies. Click to stop.",
-  "143f6ea01a93738a": "Unlink the Slack thread"
+  "143f6ea01a93738a": "Unlink the Slack thread",
+  "49266b28b05f9f92": [
+    "搜索找到的每条新 Slack 消息都会运行该提示词。可在提示词中使用 ",
+    ["text"],
+    "、",
+    ["permalink"],
+    "、",
+    ["author"],
+    "或 ",
+    ["body"],
+    "。链接到某个线程的 Slack 线程中的消息会发往该线程。Claude 发送的消息永远不会运行。"
+  ],
+  "664b299e30ef7d2d": "Slack 搜索",
+  "69b5cdfe922bf5ad": "Slack 搜索筛选条件",
+  "73377c6c60499d25": "检查间隔",
+  "3079611f0353811f": "分钟",
+  "0f9341141a12c557": "回应表情",
+  "87c65ef8907a396f": "表情名称，可选",
+  "07a92310fd860807": [
+    "若只在消息提及某人（如 @Claude）时运行，请添加筛选：",
+    ["path"],
+    " 等于其 Slack 成员 ID。"
+  ],
+  "f9bda749cf71a715": "收到 Slack 消息时",
+  "626df16dfe811477": "收到 Slack 消息时",
+  "c71ad7b264bfc7aa": "Slack 设置无效",
+  "c106de25cdd46ad8": "请输入 Slack 搜索，例如 from:me。",
+  "c118f7cec195b738": "请以整数分钟检查 Slack，至少 1 分钟。",
+  "beb623f188b2588a": "请输入不带冒号的表情名称，例如 eyes。"
 }

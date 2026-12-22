@@ -7,6 +7,7 @@ import {
   type ManagedPolicyDocument,
   ScheduledTaskUpsertInput,
   SecretRequestError,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -106,6 +107,7 @@ const withService = <A, E>(
     readonly sql?: SqlClient.SqlClient;
     readonly workers?: Map<string, Effect.Effect<void>>;
     readonly policy?: ManagedPolicyDocument;
+    readonly sendToThread?: ThreadManagementService.ThreadManagementService["Service"]["sendToThread"];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -170,7 +172,9 @@ const withService = <A, E>(
         namedProjectsRoot: "/projects",
         isScratchProject: () => Effect.succeed(false),
       }),
-      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(ThreadManagementService.ThreadManagementService)(
+        options.sendToThread === undefined ? {} : { sendToThread: options.sendToThread },
+      ),
       Layer.mock(SecretRequests.SecretRequests)({
         consume: ({ ref }) => {
           const value = secretsByRef.get(ref);
@@ -243,6 +247,70 @@ it.effect("dispatches exactly the rendered prompt and logs the delivery", () =>
       assert.notEqual(next, frame);
     }),
   ),
+);
+
+it.effect(
+  "a Slack task runs only its poller's deliveries, once each, and follows linked threads",
+  () =>
+    Effect.gen(function* () {
+      const sends = yield* Queue.unbounded<{ readonly threadId: string; readonly text: string }>();
+      yield* withService(
+        ({ service, launches }) =>
+          Effect.gen(function* () {
+            const { task } = yield* service.upsert(
+              yield* webhookTaskInput({
+                prompt: "Route this: {{body.text}}",
+                schedule: {
+                  type: "webhook",
+                  slack: { query: "from:<@U1>", pollEveryMs: 60_000, reaction: "eyes" },
+                },
+              }),
+            );
+            assert.deepEqual(task.schedule.type === "webhook" ? task.schedule.slack : undefined, {
+              query: "from:<@U1>",
+              pollEveryMs: 60_000,
+              reaction: "eyes",
+            });
+            // Holding the URL token is not enough: only the poller delivers to a Slack task.
+            assert.equal((yield* service.triggerWebhook(requestFor(task)))._tag, "not_found");
+
+            const body = (ts: string) => JSON.stringify({ ts, text: `fix the build ${ts}` });
+            const fromSlack = (ts: string, targetThreadId: ThreadId | null) =>
+              requestFor(task, {
+                token: "",
+                body: new TextEncoder().encode(body(ts)),
+                bodyText: body(ts),
+                relayDeliveryId: `slack:${task.id}:C1:${ts}`,
+                slack: { targetThreadId },
+              });
+            const first = yield* service.triggerWebhook(fromSlack("1.1", null));
+            assert.equal(first._tag === "accepted" ? first.outcome : first._tag, "accepted");
+            assert.include((yield* Queue.take(launches)).initialMessage?.text, "fix the build 1.1");
+            // A later poll that reads the same message again does not run it twice.
+            const again = yield* service.triggerWebhook(fromSlack("1.1", null));
+            assert.equal(again._tag === "accepted" ? again.outcome : again._tag, "duplicate");
+
+            yield* service.triggerWebhook(fromSlack("2.2", ThreadId.make("thread-linked")));
+            const sent = yield* Queue.take(sends);
+            assert.equal(sent.threadId, "thread-linked");
+            assert.include(sent.text, "fix the build 2.2");
+            // A saved edit that leaves out the Slack source keeps it.
+            const { task: edited } = yield* service.upsert(
+              yield* webhookTaskInput({ title: "Renamed", schedule: { type: "webhook" } }),
+            );
+            assert.equal(
+              edited.schedule.type === "webhook" && edited.schedule.slack?.query,
+              "from:<@U1>",
+            );
+          }),
+        {
+          sendToThread: (input) =>
+            Queue.offer(sends, { threadId: input.threadId, text: input.text }).pipe(
+              Effect.as({} as never),
+            ),
+        },
+      );
+    }),
 );
 
 it("builds the relay hook URL from the managed tunnel's key, never the environment id", () => {

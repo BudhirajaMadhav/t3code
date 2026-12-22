@@ -22436,5 +22436,33 @@
   "49b9761968146ee2": ["Open the Slack thread in ", ["channel"], ": ", ["title"]],
   "46ea80918c5601a6": "Stop watching the Slack thread",
   "2b14eb8c3d626202": "Watching: the agent wakes when someone replies. Click to stop.",
-  "143f6ea01a93738a": "Unlink the Slack thread"
+  "143f6ea01a93738a": "Unlink the Slack thread",
+  "49266b28b05f9f92": [
+    "検索で見つかった新しい Slack メッセージごとにプロンプトを実行します。",
+    ["text"],
+    "、",
+    ["permalink"],
+    "、",
+    ["author"],
+    "、または ",
+    ["body"],
+    " をプロンプトで使えます。スレッドにリンクされた Slack スレッド内のメッセージは、そのスレッドに送られます。Claude が送ったメッセージは実行されません。"
+  ],
+  "664b299e30ef7d2d": "Slack 検索",
+  "69b5cdfe922bf5ad": "Slack 検索フィルター",
+  "73377c6c60499d25": "確認間隔",
+  "3079611f0353811f": "分",
+  "0f9341141a12c557": "リアクション",
+  "87c65ef8907a396f": "絵文字名、任意",
+  "07a92310fd860807": [
+    "メッセージが誰か（@Claude など）にメンションしたときだけ実行するには、",
+    ["path"],
+    " がその人の Slack メンバー ID と等しいフィルターを追加します。"
+  ],
+  "f9bda749cf71a715": "Slack メッセージ時",
+  "626df16dfe811477": "Slack メッセージ時",
+  "c71ad7b264bfc7aa": "Slack 設定が無効です",
+  "c106de25cdd46ad8": "Slack 検索を入力してください（例: from:me）。",
+  "c118f7cec195b738": "Slack の確認間隔は 1 以上の整数の分で指定してください。",
+  "beb623f188b2588a": "絵文字名をコロンなしで入力してください（例: eyes）。"
 }

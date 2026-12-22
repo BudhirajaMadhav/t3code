@@ -70,3 +70,14 @@ Choose **On webhook** as a task's schedule to trigger runs from external service
 - **Deduplication & coalescing**: Set a **Duplicate request key** (e.g. `{{headers.delivery-id}}`; ignores repeats for 7 days) or a **Coalesce key** with a 10–3600s window (default 120s; runs once with the latest payload when the window closes). Coalesced updates are rate-limited to 60/min (`HTTP 429`).
 - **Offline delivery**: By default, offline environments return an error. Enable **Settings → Sharing & access → Hold webhooks while offline** to buffer T3 Connect webhooks for up to 24 hours, and optionally set **Skip requests older than** on the task.
 - **Debugging**: Open **Deliveries** from a task's menu (web/desktop) to inspect recent payloads and rendered prompts.
+
+### Slack automations (this fork)
+
+Choose **On Slack message** (web/desktop) to run a task for each new Slack message a search finds, for example your own messages that tag @Claude. The machine that runs the task needs Claude Code with the claude.ai Slack connector signed in.
+
+- **Slack search**: Slack search filters, such as `from:me` or `from:me in:#deploys`. **Check every** sets how often T3 Code searches (at least 1 minute); search can take up to a minute to show a new message.
+- **Only some messages**: Add a filter such as `body.mentions[]` equals the member ID of the person or app to run only on messages that mention them. In Slack, copy a member ID from their profile.
+- **Prompt placeholders**: `{{body.text}}`, `{{body.permalink}}`, `{{body.author}}`, `{{body.channelName}}`, or `{{body}}`.
+- **Follow-ups**: A message in a Slack thread that is linked to a thread goes to that thread instead of the task's. To route new requests yourself, use **One thread (continue conversation)** and tell that thread in the prompt to send each request to the right thread and link the Slack thread to it.
+- **Reaction**: Set **React with** (such as `eyes`) to mark each message that ran. Messages Claude sent never run.
+- **Catching up**: After a restart, the task reads back to its last run, up to 24 hours. A paused task skips what arrived while it was paused. If a search fails, **Deliveries** shows why.

@@ -191,6 +191,70 @@ export function parseSlackConversationRead(
   return { channelId: channel[2] ?? null, channelName: channel[1] ?? null, title: null, replies };
 }
 
+/** Fork: one `slack_search_public_and_private` result, the body of a Slack-trigger delivery. */
+export interface SlackSearchMessage {
+  readonly channelId: string;
+  /** Null for DMs. */
+  readonly channelName: string | null;
+  readonly ts: string;
+  /** The Slack thread a reply belongs to; null for a top-level message. */
+  readonly threadTs: string | null;
+  readonly userId: string | null;
+  readonly author: string;
+  readonly text: string;
+  readonly permalink: string;
+  /** User ids the message mentions, in order. */
+  readonly mentions: ReadonlyArray<string>;
+  readonly sentByClaude: boolean;
+}
+
+const SEARCH_RESULT_HEADER = /^### Result \d+ of \d+[ \t]*$/m;
+const MENTION = /<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/g;
+
+/** A `response_format: "detailed"` search page, oldest first as asked; null if unrecognized. */
+export function parseSlackSearchResults(text: string): ReadonlyArray<SlackSearchMessage> | null {
+  if (!text.includes("# Search Results")) return null;
+  return text
+    .split(SEARCH_RESULT_HEADER)
+    .slice(1)
+    .flatMap((block): Array<SlackSearchMessage> => {
+      const channel = /^Channel: (.*?) \(ID: ([CGD][A-Z0-9]+)\)/m.exec(block);
+      const ts = /^Message_ts: (\d+\.\d+)\s*$/m.exec(block)?.[1];
+      const permalink = /^Permalink: \[[^\]]*\]\((\S+?)\)\s*$/m.exec(block)?.[1];
+      if (channel === null || ts === undefined || permalink === undefined) return [];
+      const from = /^From: (.+?)\s*$/m.exec(block)?.[1] ?? "Someone";
+      let threadTs: string | null = null;
+      try {
+        threadTs = new URL(permalink).searchParams.get("thread_ts");
+      } catch {
+        // An unparsable link has no thread.
+      }
+      const lines = block
+        .split("\n")
+        .filter((line) => line === ">" || line.startsWith("> "))
+        .map((line) => line.slice(2));
+      const sentByClaude = lines.some((line) => CLAUDE_SENT_MARKER.test(line));
+      const body = lines.filter((line) => !CLAUDE_SENT_MARKER.test(line));
+      return [
+        {
+          channelId: channel[2]!,
+          channelName: channel[1]?.startsWith("#") ? channel[1].slice(1) : null,
+          ts,
+          threadTs:
+            threadTs !== null && /^\d+\.\d+$/.test(threadTs) && threadTs !== ts ? threadTs : null,
+          userId: /\(ID: ([UBW][A-Z0-9]+)\)/.exec(from)?.[1] ?? null,
+          author: from.replace(/\s*<[^>]*>/, "").replace(/\s*\(ID: [UBW][A-Z0-9]+\)$/, ""),
+          text: body.map(cleanSlackMarkup).join("\n").trim(),
+          permalink,
+          mentions: [
+            ...new Set(body.flatMap((line) => [...line.matchAll(MENTION)].map((m) => m[1]!))),
+          ],
+          sentByClaude,
+        },
+      ];
+    });
+}
+
 /** The connector's next-page cursor, which it puts in `pagination_info` beside the messages. */
 export function mcpToolCursor(result: unknown): string | null {
   if (!Predicate.isObject(result) || !Array.isArray(result.content)) return null;
@@ -199,7 +263,7 @@ export function mcpToolCursor(result: unknown): string | null {
     try {
       const parsed: unknown = JSON.parse(entry.text);
       if (Predicate.isObject(parsed) && typeof parsed.pagination_info === "string") {
-        return /cursor: `([^`]+)`/.exec(parsed.pagination_info)?.[1] ?? null;
+        return /cursor:? `([^`]+)`/.exec(parsed.pagination_info)?.[1] ?? null;
       }
     } catch {
       // Plain text has no cursor.
@@ -220,6 +284,7 @@ export function mcpToolText(result: unknown): string | null {
     if (Predicate.isObject(parsed)) {
       if (typeof parsed.messages === "string") return parsed.messages;
       if (typeof parsed.result === "string") return parsed.result;
+      if (typeof parsed.results === "string") return parsed.results;
     }
   } catch {
     // Plain text, not JSON.

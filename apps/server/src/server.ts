@@ -11,6 +11,7 @@ import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReact
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import * as SlackReader from "./slack/SlackReader.ts";
 import * as SlackThreadWatchReactor from "./slack/SlackThreadWatchReactor.ts";
+import * as SlackTriggerPoller from "./slack/SlackTriggerPoller.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
@@ -816,13 +817,14 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Layer.provide(layerPullRequestService),
     Layer.provide(ProjectionStoreV2.layer),
   ),
+  // Fork: the watch reactor and the Slack trigger poller share one Slack reader.
   Layer.effectDiscard(
     Effect.gen(function* () {
-      const service = yield* SlackThreadWatchReactor.SlackThreadWatchReactor;
-      yield* service.start();
+      yield* (yield* SlackThreadWatchReactor.SlackThreadWatchReactor).start();
+      yield* (yield* SlackTriggerPoller.SlackTriggerPoller).start();
     }),
   ).pipe(
-    Layer.provide(SlackThreadWatchReactor.layer),
+    Layer.provide(Layer.mergeAll(SlackThreadWatchReactor.layer, SlackTriggerPoller.layer)),
     Layer.provide(SlackReader.layer),
     Layer.provide(ProjectionStoreV2.layer),
   ),

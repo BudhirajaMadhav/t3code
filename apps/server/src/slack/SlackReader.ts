@@ -6,6 +6,7 @@ import { query as claudeQuery, type SDKUserMessage } from "@anthropic-ai/claude-
 import { ClaudeSettings, defaultInstanceIdForDriver, ProviderDriverKind } from "@t3tools/contracts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -27,7 +28,10 @@ import {
   mcpToolCursor,
   mcpToolText,
   parseSlackConversationRead,
+  parseSlackSearchResults,
   parseSlackThreadRead,
+  type SlackReply,
+  type SlackSearchMessage,
   parseSlackUserId,
   type SlackThreadRead,
 } from "./slackThreadWatch.ts";
@@ -39,6 +43,16 @@ const CONNECT_POLL_MS = 500;
 // ponytail: past 500 new messages in one poll the oldest are skipped (the wake says so); keep a
 // gap cursor if a watched conversation ever moves that fast.
 const CONVERSATION_PAGE_LIMIT = 5;
+// Search pages hold 20 results; the rest wait for the next poll, which starts after the last one read.
+const SEARCH_PAGE_LIMIT = 5;
+const IDLE_CLOSE_MS = 5 * 60_000;
+
+/** A Slack ts moved by whole microseconds, such as "1797941668.020059" to "...020058". */
+const shiftTs = (ts: string, micros: bigint) => {
+  const [seconds = "0", fraction = "0"] = ts.split(".");
+  const total = BigInt(seconds) * 1_000_000n + BigInt(fraction.padEnd(6, "0").slice(0, 6)) + micros;
+  return `${total / 1_000_000n}.${String(total % 1_000_000n).padStart(6, "0")}`;
+};
 
 export class SlackReadError extends Schema.TaggedError<SlackReadError>()("SlackReadError", {
   detail: Schema.String,
@@ -63,8 +77,29 @@ export class SlackReader extends Context.Service<
     }) => Effect.Effect<SlackThreadRead & { readonly channelId: string | null }, SlackReadError>;
     /** The Slack user the connector acts as; null when the profile has no id. */
     readonly readSelfUserId: Effect.Effect<string | null, SlackReadError>;
+    /** Messages matching `query` from `after` (Unix seconds, inclusive) on, oldest first. */
+    readonly search: (input: {
+      readonly query: string;
+      readonly after: number;
+    }) => Effect.Effect<
+      { readonly messages: ReadonlyArray<SlackSearchMessage>; readonly truncated: boolean },
+      SlackReadError
+    >;
+    /** One message as a channel or thread read shows it, with the "Sent using" footer search drops. */
+    readonly readMessage: (input: {
+      readonly channelId: string;
+      readonly ts: string;
+      readonly threadTs: string | null;
+    }) => Effect.Effect<SlackReply | null, SlackReadError>;
+    readonly addReaction: (input: {
+      readonly channelId: string;
+      readonly ts: string;
+      readonly emoji: string;
+    }) => Effect.Effect<void, SlackReadError>;
     /** Stops the CLI; the next read starts a new one. */
     readonly close: Effect.Effect<void>;
+    /** Stops the CLI only when no call used it for a few minutes, so other pollers keep it warm. */
+    readonly closeIfIdle: Effect.Effect<void>;
   }
 >()("t3/slack/SlackReader") {}
 
@@ -109,6 +144,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const lock = yield* Semaphore.make(1);
   let live: { readonly query: ClaudeQuery; readonly abort: AbortController } | undefined;
+  let lastCallAt = 0;
 
   const abortLive = Effect.sync(() => {
     live?.abort.abort();
@@ -116,6 +152,11 @@ const make = Effect.gen(function* () {
   });
   // Under the lock, so a sweep's close cannot abort a CLI that a tool call is starting or using.
   const close = lock.withPermits(1)(abortLive);
+  const closeIfIdle = lock.withPermits(1)(
+    Effect.flatMap(Clock.currentTimeMillis, (now) =>
+      now - lastCallAt < IDLE_CLOSE_MS ? Effect.void : abortLive,
+    ),
+  );
 
   // ponytail: always the default Claude instance; pick the thread's instance if several logins matter.
   const launch = Effect.gen(function* () {
@@ -173,6 +214,7 @@ const make = Effect.gen(function* () {
     lock.withPermits(1)(
       Effect.gen(function* () {
         const opened = live ?? (yield* launch);
+        lastCallAt = yield* Clock.currentTimeMillis;
         const result = yield* Effect.tryPromise({
           try: () => mcpCall(opened.query, `${SLACK_TOOL_PREFIX}${tool}`, args),
           catch: (cause) => failure(describe(cause)),
@@ -243,7 +285,71 @@ const make = Effect.gen(function* () {
     readSelfUserId: call("slack_read_user_profile", { response_format: "detailed" }).pipe(
       Effect.map(({ text }) => parseSlackUserId(text)),
     ),
+    search: Effect.fn("SlackReader.search")(function* (input) {
+      const messages: Array<SlackSearchMessage> = [];
+      let cursor: string | null = null;
+      let pages = 0;
+      do {
+        const page: { readonly text: string; readonly cursor: string | null } = yield* call(
+          "slack_search_public_and_private",
+          {
+            filters: input.query,
+            after: String(input.after),
+            sort: "timestamp",
+            sort_dir: "asc",
+            content_types: "messages",
+            include_context: false,
+            limit: 20,
+            response_format: "detailed",
+            natural_language_query: "",
+            ...(cursor === null ? {} : { cursor }),
+          },
+        );
+        const read = parseSlackSearchResults(page.text);
+        if (read === null) {
+          return yield* failure(
+            `Unreadable reply from slack_search_public_and_private: ${page.text.slice(0, 200)}`,
+          );
+        }
+        messages.push(...read);
+        cursor = page.cursor;
+        pages += 1;
+      } while (cursor !== null && pages < SEARCH_PAGE_LIMIT);
+      return { messages, truncated: cursor !== null };
+    }),
+    readMessage: Effect.fn("SlackReader.readMessage")(function* (input) {
+      // Slack's bounds are exclusive, so read from one microsecond either side of the message.
+      const before = shiftTs(input.ts, -1n);
+      const { text } =
+        input.threadTs === null
+          ? yield* call("slack_read_channel", {
+              channel_id: input.channelId,
+              oldest: before,
+              latest: shiftTs(input.ts, 1n),
+              limit: 1,
+              response_format: "detailed",
+            })
+          : yield* call("slack_read_thread", {
+              channel_id: input.channelId,
+              message_ts: input.threadTs,
+              oldest: before,
+              limit: 1,
+              response_format: "detailed",
+            });
+      const read =
+        input.threadTs === null ? parseSlackConversationRead(text) : parseSlackThreadRead(text);
+      if (read === null) return yield* failure(`Unreadable message read: ${text.slice(0, 200)}`);
+      return read.replies.find((reply) => reply.ts === input.ts) ?? null;
+    }),
+    addReaction: Effect.fn("SlackReader.addReaction")(function* (input) {
+      yield* call("slack_add_reaction", {
+        channel_id: input.channelId,
+        message_ts: input.ts,
+        emoji: input.emoji,
+      });
+    }),
     close,
+    closeIfIdle,
   });
 });
 

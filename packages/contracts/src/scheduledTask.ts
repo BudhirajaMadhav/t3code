@@ -168,12 +168,32 @@ const ScheduledTaskWebhookFilters = Schema.Array(ScheduledTaskWebhookFilter)
     description: "All must match. Max 16. Omitted: keep stored. [] clears.",
   });
 
+/** Fork: Slack messages instead of HTTP requests. Each new search result is one delivery. */
+export const ScheduledTaskWebhookSlackSource = Schema.Struct({
+  query: TrimmedNonEmptyString.annotate({
+    description: "Slack search filters, such as 'from:<@U123>' or 'in:<#C123>'.",
+  }),
+  pollEveryMs: Schema.Int.check(
+    Schema.isGreaterThanOrEqualTo(MIN_SCHEDULED_TASK_INTERVAL_MS),
+  ).annotate({ description: "Min 60000." }),
+  reaction: Schema.optional(
+    TrimmedNonEmptyString.check(Schema.isPattern(/^[a-z0-9_+'-]+$/)).annotate({
+      description: "Emoji name without colons, added to each message that runs, such as 'eyes'.",
+    }),
+  ),
+}).annotate({
+  description:
+    "Poll Slack search. Body: channelId, channelName, ts, threadTs, userId, author, text, permalink, mentions (user ids). Messages Claude sent never run. A message in a Slack thread linked to a T3 thread goes to that thread.",
+});
+export type ScheduledTaskWebhookSlackSource = typeof ScheduledTaskWebhookSlackSource.Type;
+
 const ScheduledTaskWebhookSchedule = Schema.Struct({
   type: Schema.Literal("webhook"),
   signature: Schema.NullOr(ScheduledTaskWebhookSignature),
   maxDeliveryAgeMinutes: Schema.optional(Schema.NullOr(WebhookMaxDeliveryAgeMinutes)),
   dedupe: Schema.optional(ScheduledTaskWebhookDedupe),
   filters: Schema.optional(ScheduledTaskWebhookFilters),
+  slack: Schema.optional(ScheduledTaskWebhookSlackSource),
 }).annotate({
   description: "Run on each webhook request.",
 });
@@ -198,6 +218,9 @@ const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
   maxDeliveryAgeMinutes: Schema.optional(Schema.NullOr(WebhookMaxDeliveryAgeMinutes)),
   dedupe: Schema.optional(ScheduledTaskWebhookDedupe),
   filters: Schema.optional(ScheduledTaskWebhookFilters),
+  slack: Schema.optional(Schema.NullOr(ScheduledTaskWebhookSlackSource)).annotate({
+    description: "Omitted: keep stored. Null: HTTP requests instead.",
+  }),
 }).annotate({
   description:
     "Run per webhook request. Prompt can use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}}, {{request}}.",

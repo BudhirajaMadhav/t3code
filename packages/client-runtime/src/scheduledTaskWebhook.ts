@@ -10,6 +10,9 @@ import { mFallback, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
 export const DEFAULT_WEBHOOK_PROMPT = "Handle this webhook:\n{{body}}";
+/** Fork: the prompt a new Slack trigger starts with. */
+export const DEFAULT_SLACK_PROMPT =
+  "Handle this Slack message from {{body.author}}:\n{{body.text}}\n\nLink: {{body.permalink}}";
 
 /** Blank means "no limit"; undefined means the input is not a valid limit, which blocks saving. */
 export function parseMaxDeliveryAge(value: string): number | null | undefined {

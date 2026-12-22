@@ -35,6 +35,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import {
+  DEFAULT_SLACK_PROMPT,
   DEFAULT_WEBHOOK_PROMPT,
   emptyWebhookFilterDraft,
   parseWebhookFilterDrafts,
@@ -114,6 +115,7 @@ import {
   defaultScheduledTaskProjectId,
   matchesScheduledTaskScope,
   scheduleFromDraft,
+  slackDraft,
   scheduleLabel,
   scheduledTaskDefaultModel,
   weekdayShortLabel,
@@ -227,6 +229,8 @@ const EMPTY_DRAFT: DraftState = {
   coalesceWindowSeconds: "",
   filters: [],
   savedFilters: [],
+  ...slackDraft(undefined),
+  slackQuery: "from:me",
 };
 
 /** Starting points offered while an environment has no tasks; each opens the editor prefilled. */
@@ -1656,6 +1660,10 @@ function ScheduledTaskEditorForm({
           projectId: defaultScheduledTaskProjectId(scopedProjects, scope),
         },
   );
+  // Fork: other servers drop the Slack source and would save a plain webhook.
+  const offersSlack =
+    environment?.serverConfig?.environment.capabilities.scheduledTaskSlackTriggers === true ||
+    draft.scheduleMode === "slack";
   // Pinned first. The chosen project stays listed after it is archived.
   const projects = scopedProjects
     .filter(
@@ -1757,7 +1765,10 @@ function ScheduledTaskEditorForm({
       return;
     }
     const parsedFilters = parseWebhookFilterDrafts(draft.filters, m);
-    if (draft.scheduleMode === "webhook" && "error" in parsedFilters) {
+    if (
+      (draft.scheduleMode === "webhook" || draft.scheduleMode === "slack") &&
+      "error" in parsedFilters
+    ) {
       reportFailure(gt`Invalid filter`, parsedFilters.error);
       return;
     }
@@ -2144,7 +2155,8 @@ function ScheduledTaskEditorForm({
                     mode === "fixed" ||
                     mode === "once" ||
                     mode === "interval" ||
-                    mode === "webhook"
+                    mode === "webhook" ||
+                    mode === "slack"
                   )
                     setDraft((current) => {
                       const suggested =
@@ -2159,10 +2171,13 @@ function ScheduledTaskEditorForm({
                               runAt: toDateTimeLocalValue(suggested),
                               savedRunAt: suggested.toISOString(),
                             }),
-                        prompt:
-                          mode === "webhook" && !current.prompt.trim()
+                        prompt: current.prompt.trim()
+                          ? current.prompt
+                          : mode === "webhook"
                             ? DEFAULT_WEBHOOK_PROMPT
-                            : current.prompt,
+                            : mode === "slack"
+                              ? DEFAULT_SLACK_PROMPT
+                              : current.prompt,
                       };
                     });
                 }}
@@ -2184,20 +2199,91 @@ function ScheduledTaskEditorForm({
                 >
                   <T>On webhook</T>
                 </Toggle>
+                {offersSlack ? (
+                  <Toggle
+                    value="slack"
+                    disabled={webhookDenial !== undefined && draft.scheduleMode !== "slack"}
+                  >
+                    <T>On Slack message</T>
+                  </Toggle>
+                ) : null}
               </ToggleGroup>
             </div>
 
             {webhookDenial !== undefined ? (
               <ManagedNotice>
-                {draft.scheduleMode === "webhook"
+                {draft.scheduleMode === "webhook" || draft.scheduleMode === "slack"
                   ? gt`${{ webhookDenial }} Switch this task to a time or an interval, or turn it off, to save it.`
                   : webhookDenial}
               </ManagedNotice>
             ) : null}
             {/* A disabled task still saves, so keep its fields reachable for fixing. */}
-            {draft.scheduleMode === "webhook" &&
+            {(draft.scheduleMode === "webhook" || draft.scheduleMode === "slack") &&
             webhookDenial !== undefined &&
-            draft.enabled ? null : draft.scheduleMode === "webhook" ? (
+            draft.enabled ? null : draft.scheduleMode === "slack" ? (
+              <div className="space-y-4">
+                <p className="text-xs text-muted-foreground">
+                  {gt`Each new Slack message the search finds runs the prompt. Use ${{ text: "{{body.text}}" }}, ${{ permalink: "{{body.permalink}}" }}, ${{ author: "{{body.author}}" }} or ${{ body: "{{body}}" }} in the prompt. A message in a Slack thread linked to a thread goes to that thread instead. Messages Claude sent never run.`}
+                </p>
+                <Field
+                  label={gt`Slack search`}
+                  hint={gt`Slack search filters`}
+                  htmlFor="scheduled-task-slack-query"
+                >
+                  <Input
+                    id="scheduled-task-slack-query"
+                    placeholder="from:me in:#deploys"
+                    value={draft.slackQuery}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, slackQuery: event.target.value }))
+                    }
+                  />
+                </Field>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field
+                    label={gt`Check every`}
+                    hint={gt`minutes`}
+                    htmlFor="scheduled-task-slack-poll"
+                  >
+                    <Input
+                      id="scheduled-task-slack-poll"
+                      type="number"
+                      nativeInput
+                      min={1}
+                      step={1}
+                      value={draft.slackPollMinutes}
+                      onChange={(event) =>
+                        setDraft((current) => ({
+                          ...current,
+                          slackPollMinutes: event.target.value,
+                        }))
+                      }
+                    />
+                  </Field>
+                  <Field
+                    label={gt`React with`}
+                    hint={gt`emoji name, optional`}
+                    htmlFor="scheduled-task-slack-reaction"
+                  >
+                    <Input
+                      id="scheduled-task-slack-reaction"
+                      placeholder="eyes"
+                      value={draft.slackReaction}
+                      onChange={(event) =>
+                        setDraft((current) => ({ ...current, slackReaction: event.target.value }))
+                      }
+                    />
+                  </Field>
+                </div>
+                <WebhookFiltersField
+                  filters={draft.filters}
+                  onChange={(filters) => setDraft((current) => ({ ...current, filters }))}
+                />
+                <p className="text-xs text-muted-foreground">
+                  {gt`To run only when a message mentions someone, such as @Claude, filter ${{ path: "body.mentions[]" }} equals their Slack member ID.`}
+                </p>
+              </div>
+            ) : draft.scheduleMode === "webhook" ? (
               <div className="space-y-4">
                 <WebhookEndpointField environmentId={environmentId} task={liveTask} />
                 <p className="text-xs text-muted-foreground">
@@ -2472,7 +2558,9 @@ function ScheduledTaskEditorForm({
             )}
           </div>
 
-          {offersGateScripts && draft.scheduleMode !== "webhook" ? (
+          {offersGateScripts &&
+          draft.scheduleMode !== "webhook" &&
+          draft.scheduleMode !== "slack" ? (
             <div className="space-y-2">
               <Field label={gt`Gate script`} hint={gt`optional`} htmlFor="scheduled-task-gate">
                 <Input
@@ -2523,7 +2611,9 @@ function ScheduledTaskEditorForm({
             !connected ||
             !tasksQuery.data ||
             automaticBaseRefLoading ||
-            (draft.enabled && draft.scheduleMode === "webhook" && webhookDenial !== undefined)
+            (draft.enabled &&
+              (draft.scheduleMode === "webhook" || draft.scheduleMode === "slack") &&
+              webhookDenial !== undefined)
           }
           onClick={() => void submit()}
         >

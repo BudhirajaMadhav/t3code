@@ -201,13 +201,39 @@ describe("webhook scheduled tasks", () => {
       signature,
       maxDeliveryAgeMinutes: null,
       dedupe: {},
+      slack: null,
     });
     expect(scheduleFromDraft({ ...draft, signatureSecret: " new " })).toEqual({
       type: "webhook",
       signature: { ...signature, secret: "new" },
       maxDeliveryAgeMinutes: null,
       dedupe: {},
+      slack: null,
     });
+  });
+
+  it("keeps a Slack trigger a Slack trigger through an edit", () => {
+    const slack = { query: "from:me", pollEveryMs: 120_000, reaction: "eyes" };
+    const draft = taskToDraft({
+      ...webhookTask,
+      schedule: { type: "webhook", signature: null, slack },
+    });
+    expect(draft.scheduleMode).toBe("slack");
+    expect(draft.slackPollMinutes).toBe("2");
+    expect(scheduleFromDraft({ ...draft, title: "Renamed" })).toEqual({
+      type: "webhook",
+      signature: null,
+      maxDeliveryAgeMinutes: null,
+      slack,
+    });
+    expect(scheduleFromDraft({ ...draft, slackReaction: "", slackPollMinutes: "5" })).toMatchObject(
+      {
+        slack: { query: "from:me", pollEveryMs: 300_000 },
+      },
+    );
+    expect(scheduleFromDraft({ ...draft, slackQuery: " " })).toBeNull();
+    expect(scheduleFromDraft({ ...draft, slackPollMinutes: "0.5" })).toBeNull();
+    expect(scheduleFromDraft({ ...draft, slackReaction: ":eyes:" })).toBeNull();
   });
 
   it("sends filters only when the form changed them", () => {

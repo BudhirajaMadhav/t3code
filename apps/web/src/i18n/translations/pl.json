@@ -25165,5 +25165,33 @@
   "49b9761968146ee2": ["Open the Slack thread in ", ["channel"], ": ", ["title"]],
   "46ea80918c5601a6": "Stop watching the Slack thread",
   "2b14eb8c3d626202": "Watching: the agent wakes when someone replies. Click to stop.",
-  "143f6ea01a93738a": "Unlink the Slack thread"
+  "143f6ea01a93738a": "Unlink the Slack thread",
+  "49266b28b05f9f92": [
+    "Każda nowa wiadomość Slack znaleziona przez wyszukiwanie uruchamia prompt. Użyj ",
+    ["text"],
+    ", ",
+    ["permalink"],
+    ", ",
+    ["author"],
+    " lub ",
+    ["body"],
+    " w prompcie. Wiadomość w wątku Slack połączonym z wątkiem trafia do tego wątku. Wiadomości wysłane przez Claude nigdy się nie uruchamiają."
+  ],
+  "664b299e30ef7d2d": "Wyszukiwanie Slack",
+  "69b5cdfe922bf5ad": "Filtry wyszukiwania Slack",
+  "73377c6c60499d25": "Sprawdzaj co",
+  "3079611f0353811f": "minut",
+  "0f9341141a12c557": "Reaguj emoji",
+  "87c65ef8907a396f": "nazwa emoji, opcjonalnie",
+  "07a92310fd860807": [
+    "Aby uruchamiać tylko, gdy wiadomość wspomina kogoś, np. @Claude, ustaw filtr ",
+    ["path"],
+    " równy jego identyfikatorowi członka Slack."
+  ],
+  "f9bda749cf71a715": "Przy wiadomości Slack",
+  "626df16dfe811477": "Przy wiadomości Slack",
+  "c71ad7b264bfc7aa": "Nieprawidłowe ustawienia Slack",
+  "c106de25cdd46ad8": "Wpisz wyszukiwanie Slack, np. from:me.",
+  "c118f7cec195b738": "Sprawdzaj Slack co pełną liczbę minut, co najmniej 1.",
+  "beb623f188b2588a": "Wpisz nazwę emoji bez dwukropków, np. eyes."
 }

@@ -10,6 +10,7 @@ import {
   type ScheduledTaskSchedule,
   type ScheduledTaskThreadMode,
   type ScheduledTaskUpsertSchedule,
+  type ScheduledTaskWebhookSlackSource,
   scheduledTaskThreadMode,
   type ModelSelection,
   type RuntimeMode,
@@ -55,7 +56,8 @@ export function scheduleLabel(
   resolve: MessageResolver = m,
   locale: string = getActiveLocale(),
 ): string {
-  if (schedule.type === "webhook") return resolve(msg("On webhook"));
+  if (schedule.type === "webhook")
+    return resolve(schedule.slack === undefined ? msg("On webhook") : msg("On Slack message"));
   if (schedule.type === "once") {
     return resolve(
       msg`Once, ${{ time: formatDateTimeTimestamp(schedule.runAt, timestampFormat) }}`,
@@ -121,7 +123,7 @@ export function validateScheduledTasksSearch(raw: Record<string, unknown>): {
   };
 }
 
-export type ScheduleMode = "fixed" | "once" | "interval" | "webhook";
+export type ScheduleMode = "fixed" | "once" | "interval" | "webhook" | "slack";
 export type WorkspaceMode = "root" | "worktree" | "existing_worktree";
 
 export interface DraftState {
@@ -163,6 +165,11 @@ export interface DraftState {
   readonly filters: ReadonlyArray<WebhookFilterDraft>;
   /** The filter rows the form opened with. */
   readonly savedFilters: ReadonlyArray<WebhookFilterDraft>;
+  /** Fork: Slack search filters for a Slack trigger. */
+  readonly slackQuery: string;
+  readonly slackPollMinutes: string;
+  /** Emoji name without colons; empty for none. */
+  readonly slackReaction: string;
 }
 
 export const WEBHOOK_SIGNATURE_DEFAULTS = {
@@ -191,6 +198,24 @@ export function scheduleDraftErrors(draft: DraftState, resolve: MessageResolver 
   }
   if (draft.scheduleMode === "fixed" && !draft.timeOfDay)
     return invalidRunTime(resolve(msg("Pick a time.")));
+  if (draft.scheduleMode === "slack") {
+    const title = resolve(msg("Invalid Slack settings"));
+    const errors: Array<{ title: string; description: string }> = [];
+    if (!draft.slackQuery.trim())
+      errors.push({ title, description: resolve(msg("Enter a Slack search, such as from:me.")) });
+    const minutes = Number(draft.slackPollMinutes);
+    if (!Number.isInteger(minutes) || minutes < 1)
+      errors.push({
+        title,
+        description: resolve(msg("Check Slack every whole number of minutes, at least 1.")),
+      });
+    if (draft.slackReaction.trim() && !SLACK_REACTION.test(draft.slackReaction.trim()))
+      errors.push({
+        title,
+        description: resolve(msg("Enter the emoji name without colons, such as eyes.")),
+      });
+    return errors;
+  }
   if (draft.scheduleMode !== "webhook") return [];
   if (parseMaxDeliveryAge(draft.maxDeliveryAgeMinutes) === undefined)
     return [
@@ -248,8 +273,28 @@ export function webhookDeliveryLabel(
   return label ? resolve(label) : delivery.outcome.replaceAll("_", " ");
 }
 
+const SLACK_REACTION = /^[a-z0-9_+'-]+$/;
+
 export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedule | null {
   if (scheduleDraftErrors(draft).length > 0) return null;
+  if (draft.scheduleMode === "slack") {
+    const parsedFilters = parseWebhookFilterDrafts(draft.filters);
+    if (!("filters" in parsedFilters)) return null;
+    const reaction = draft.slackReaction.trim();
+    return {
+      type: "webhook",
+      signature: null,
+      maxDeliveryAgeMinutes: null,
+      slack: {
+        query: draft.slackQuery.trim(),
+        pollEveryMs: Number(draft.slackPollMinutes) * 60_000,
+        ...(reaction ? { reaction } : {}),
+      },
+      ...(webhookFilterDraftsChanged(draft.savedFilters, draft.filters)
+        ? { filters: parsedFilters.filters }
+        : {}),
+    };
+  }
   if (draft.scheduleMode === "once") {
     const saved = draft.savedRunAt ? new Date(draft.savedRunAt) : null;
     if (saved !== null && toDateTimeLocalValue(saved) === draft.runAt)
@@ -303,6 +348,8 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
       ...(webhookFilterDraftsChanged(draft.savedFilters, draft.filters)
         ? { filters: parsedFilters.filters }
         : {}),
+      // A server keeps a Slack source that is left out, so switching to requests clears it.
+      slack: null,
     };
   }
   if (draft.scheduleMode === "interval") {
@@ -338,7 +385,12 @@ export function taskToDraft(task: ScheduledTask): DraftState {
     title: task.title,
     prompt: task.prompt,
     enabled: task.enabled,
-    scheduleMode: schedule.type === "fixed_time" ? "fixed" : schedule.type,
+    scheduleMode:
+      schedule.type === "fixed_time"
+        ? "fixed"
+        : schedule.type === "webhook" && schedule.slack !== undefined
+          ? "slack"
+          : schedule.type,
     intervalMinutes:
       schedule.type === "interval" ? String(Math.max(1, schedule.everyMs / 60_000)) : "15",
     // A time input shows nothing for an unpadded hour such as 9:05, which agents may save.
@@ -376,7 +428,16 @@ export function taskToDraft(task: ScheduledTask): DraftState {
         : "",
     filters,
     savedFilters: filters,
+    ...slackDraft(schedule.type === "webhook" ? schedule.slack : undefined),
   };
+}
+
+export function slackDraft(slack: ScheduledTaskWebhookSlackSource | undefined) {
+  return {
+    slackQuery: slack?.query ?? "",
+    slackPollMinutes: String(Math.max(1, Math.round((slack?.pollEveryMs ?? 120_000) / 60_000))),
+    slackReaction: slack?.reaction ?? "",
+  } satisfies Partial<DraftState>;
 }
 
 /** Leaves the thread but keeps the mode. Matches MCP: new threads stay out of the shared checkout. */

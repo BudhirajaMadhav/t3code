@@ -17,6 +17,7 @@ import {
   type ScheduledTaskRotateWebhookTokenInput,
   type ScheduledTaskWebhookDeliveryOutcome,
   type ScheduledTaskWebhookFilter,
+  type ScheduledTaskWebhookSlackSource,
   type ScheduledTaskListResult,
   type ScheduledTaskMutationResult,
   type ScheduledTaskRunNowInput,
@@ -174,6 +175,11 @@ export interface WebhookTriggerRequest extends WebhookRequest {
   readonly body: Uint8Array;
   readonly relayDeliveryId?: string;
   readonly receivedAt?: string;
+  /**
+   * Fork: set only by the Slack poller, never from HTTP. It replaces the URL token, and a
+   * `targetThreadId` sends the run to that thread instead of the task's.
+   */
+  readonly slack?: { readonly targetThreadId: ThreadId | null };
 }
 
 export type WebhookDeliveryOutcome =
@@ -209,6 +215,8 @@ export type WebhookTriggerResult =
 
 const webhookFilters = (filters: ReadonlyArray<ScheduledTaskWebhookFilter> | undefined) =>
   filters?.length ? { filters } : {};
+const slackSource = (slack: ScheduledTaskWebhookSlackSource | null | undefined) =>
+  slack == null ? {} : { slack };
 
 const decodeTask = Schema.decodeUnknownEffect(ScheduledTask);
 const decodeTaskId = Schema.decodeUnknownOption(ScheduledTaskId);
@@ -332,6 +340,11 @@ export class ScheduledTaskService extends Context.Service<
     readonly triggerWebhook: (
       request: WebhookTriggerRequest,
     ) => Effect.Effect<WebhookTriggerResult, ScheduledTaskError>;
+    /** Fork: logs a failed Slack poll as a delivery, so the task's delivery list shows why. */
+    readonly recordSlackPollFailure: (
+      taskId: ScheduledTaskId,
+      error: string,
+    ) => Effect.Effect<void, ScheduledTaskError>;
   }
 >()("t3/scheduledTasks/ScheduledTaskService") {}
 
@@ -1188,6 +1201,8 @@ export const layer = Layer.effect(
         readonly deliveryId: string;
         readonly prompt: string;
         readonly dispatched: Ref.Ref<boolean>;
+        /** Fork: a Slack follow-up goes to the thread linked to its Slack thread. */
+        readonly threadId?: ThreadId;
       },
       slot?: DateTime.DateTime,
     ) {
@@ -1319,6 +1334,7 @@ export const layer = Layer.effect(
 
         // A bound thread can move to another project (No project to a project) while
         // this fires. Follow it; one move needs at most two retries. Same ids replay safely.
+        const linkedThreadId = webhook?.threadId;
         const sendBound = (
           threadId: ThreadId,
           projectId: ProjectId,
@@ -1334,7 +1350,9 @@ export const layer = Layer.effect(
               text: prompt,
               attachments: [],
               mode: "queue",
-              ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
+              ...(threadMode === "fresh_session" && linkedThreadId === undefined
+                ? { freshContext: true }
+                : {}),
               createdBy: active.createdBy,
               creationSource: active.creationSource,
             })
@@ -1355,8 +1373,10 @@ export const layer = Layer.effect(
             );
 
         // Capture defects and interrupts too so dispatch failures still reach markCompleted.
+        const boundThreadId =
+          linkedThreadId ?? (active.threadId === null ? null : ThreadId.make(active.threadId));
         const result =
-          active.threadId === null
+          boundThreadId === null
             ? yield* Effect.exit(
                 resolveWorkspaceStrategy(active.projectId, active.workspaceStrategy).pipe(
                   Effect.flatMap((workspaceStrategy) =>
@@ -1388,9 +1408,7 @@ export const layer = Layer.effect(
             : yield* Effect.exit(
                 // The stored selection only seeds fresh threads. A bound run
                 // follows the thread's current provider, so it passes none.
-                sendBound(ThreadId.make(active.threadId), active.projectId, 2).pipe(
-                  Effect.as(ThreadId.make(active.threadId)),
-                ),
+                sendBound(boundThreadId, active.projectId, 2).pipe(Effect.as(boundThreadId)),
               );
 
         const runSucceeded = result._tag === "Success";
@@ -1409,7 +1427,8 @@ export const layer = Layer.effect(
           const current = row === undefined ? null : yield* decodeRow(row, origin);
           const scheduleSource = current ?? task;
           // A save that pointed the task at another thread mid-run is not refused by this move.
-          const movedOff = moved && scheduleSource.threadId === active.threadId;
+          const movedOff =
+            moved && linkedThreadId === undefined && scheduleSource.threadId === active.threadId;
           const completed: ScheduledTask = {
             ...scheduleSource,
             enabled: scheduleSource.enabled && !movedOff,
@@ -1867,6 +1886,14 @@ export const layer = Layer.effect(
                   (existingTask?.schedule.type === "webhook"
                     ? existingTask.schedule.filters
                     : undefined),
+              ),
+              // Fork: omitted keeps the stored source, so a client without Slack triggers keeps it.
+              ...slackSource(
+                input.schedule.slack === undefined
+                  ? existingTask?.schedule.type === "webhook"
+                    ? existingTask.schedule.slack
+                    : undefined
+                  : input.schedule.slack,
               ),
             }
           : input.schedule.type === "once"
@@ -2408,6 +2435,7 @@ export const layer = Layer.effect(
       task: ScheduledTask,
       deliveryId: string,
       prompt: string,
+      threadId?: ThreadId,
     ) {
       const runOutcome = (outcome: "started" | "skipped" | "failed") =>
         Effect.all([
@@ -2415,7 +2443,12 @@ export const layer = Layer.effect(
           Metrics.increment(Metrics.webhookRunsTotal, { outcome }),
         ]);
       const dispatched = yield* Ref.make(false);
-      return yield* runTask(task, "webhook", { deliveryId, prompt, dispatched }).pipe(
+      return yield* runTask(task, "webhook", {
+        deliveryId,
+        prompt,
+        dispatched,
+        ...(threadId === undefined ? {} : { threadId }),
+      }).pipe(
         Effect.flatMap(({ dispatchFailed }) =>
           dispatchFailed
             ? runOutcome("failed").pipe(
@@ -2529,9 +2562,10 @@ export const layer = Layer.effect(
       if (
         row === undefined ||
         row.webhook_token === null ||
-        !(yield* constantTimeEquals(request.token, row.webhook_token).pipe(
-          Effect.provideService(Digest.Digest, digest),
-        ))
+        (request.slack === undefined &&
+          !(yield* constantTimeEquals(request.token, row.webhook_token).pipe(
+            Effect.provideService(Digest.Digest, digest),
+          )))
       ) {
         return yield* notFound;
       }
@@ -2539,6 +2573,8 @@ export const layer = Layer.effect(
       yield* Effect.annotateCurrentSpan({ "scheduled_task.id": task.id });
       const schedule = task.schedule;
       if (schedule.type !== "webhook") return yield* notFound;
+      // Fork: a Slack task takes only its poller's deliveries, and the poller only Slack tasks'.
+      if ((schedule.slack === undefined) !== (request.slack === undefined)) return yield* notFound;
 
       const now = yield* localNow;
       // Anyone can reach the tunnel directly and set the relay's header, so
@@ -2872,7 +2908,12 @@ export const layer = Layer.effect(
           }
           yield* observe("accepted");
           const permit = yield* webhookPermit(task.id);
-          yield* runWebhookDelivery(task, deliveryId, rendered.prompt).pipe(
+          yield* runWebhookDelivery(
+            task,
+            deliveryId,
+            rendered.prompt,
+            request.slack?.targetThreadId ?? undefined,
+          ).pipe(
             permit.withPermits(1),
             Effect.ensuring(release),
             // A relay-delivered webhook is traced to the relay; the run it starts is local work
@@ -2896,6 +2937,35 @@ export const layer = Layer.effect(
         ),
       );
     });
+
+    const recordSlackPollFailure: ScheduledTaskService["Service"]["recordSlackPollFailure"] =
+      Effect.fn("ScheduledTaskService.recordSlackPollFailure")(function* (taskId, error) {
+        const uuid = yield* random
+          .uuidV4()
+          .pipe(
+            Effect.mapError((cause) => taskError("Could not generate delivery id.", { cause })),
+          );
+        yield* recordDelivery({
+          id: `delivery:slack-poll:${uuid}`,
+          taskId,
+          receivedAt: iso(yield* localNow),
+          request: {
+            hookId: taskId,
+            token: "",
+            method: "SLACK",
+            path: "",
+            query: "",
+            headers: {},
+            body: new Uint8Array(),
+            bodyText: "",
+          },
+          outcome: "dispatch_failed",
+          signatureVerified: false,
+          missing: [],
+          renderedPrompt: null,
+          error: `Slack search failed: ${error}`,
+        });
+      });
 
     const dispatchPending = Effect.fn("ScheduledTaskService.dispatchPendingWebhooks", {
       attributes: routineSpan,
@@ -3030,6 +3100,7 @@ export const layer = Layer.effect(
       listWebhookDeliveries,
       getWebhookDelivery,
       triggerWebhook,
+      recordSlackPollFailure,
     });
   }),
 );

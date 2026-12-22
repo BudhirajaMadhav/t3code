@@ -176,7 +176,7 @@ const make = Effect.gen(function* () {
             }),
           );
         }
-        if (watched === 0 && !unreadable) yield* reader.close;
+        if (watched === 0 && !unreadable) yield* reader.closeIfIdle;
       }),
     )
     .pipe(

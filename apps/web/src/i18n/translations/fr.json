@@ -23590,5 +23590,33 @@
   "49b9761968146ee2": ["Open the Slack thread in ", ["channel"], ": ", ["title"]],
   "46ea80918c5601a6": "Stop watching the Slack thread",
   "2b14eb8c3d626202": "Watching: the agent wakes when someone replies. Click to stop.",
-  "143f6ea01a93738a": "Unlink the Slack thread"
+  "143f6ea01a93738a": "Unlink the Slack thread",
+  "49266b28b05f9f92": [
+    "Chaque nouveau message Slack trouvé par la recherche exécute le prompt. Utilisez ",
+    ["text"],
+    ", ",
+    ["permalink"],
+    ", ",
+    ["author"],
+    " ou ",
+    ["body"],
+    " dans le prompt. Un message dans un fil Slack lié à un fil va plutôt dans ce fil. Les messages envoyés par Claude ne s'exécutent jamais."
+  ],
+  "664b299e30ef7d2d": "Recherche Slack",
+  "69b5cdfe922bf5ad": "Filtres de recherche Slack",
+  "73377c6c60499d25": "Vérifier toutes les",
+  "3079611f0353811f": "minutes",
+  "0f9341141a12c557": "Réagir avec",
+  "87c65ef8907a396f": "nom de l'emoji, facultatif",
+  "07a92310fd860807": [
+    "Pour n'exécuter que lorsqu'un message mentionne quelqu'un, comme @Claude, filtrez ",
+    ["path"],
+    " égal à son ID de membre Slack."
+  ],
+  "f9bda749cf71a715": "Sur message Slack",
+  "626df16dfe811477": "Sur message Slack",
+  "c71ad7b264bfc7aa": "Paramètres Slack non valides",
+  "c106de25cdd46ad8": "Saisissez une recherche Slack, comme from:me.",
+  "c118f7cec195b738": "Vérifiez Slack toutes les N minutes entières, au moins 1.",
+  "beb623f188b2588a": "Saisissez le nom de l'emoji sans deux-points, comme eyes."
 }

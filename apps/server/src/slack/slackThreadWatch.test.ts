@@ -7,6 +7,7 @@ import {
   mcpToolText,
   parseSlackConversationRead,
   parseSlackConversationTarget,
+  parseSlackSearchResults,
   parseSlackThreadRead,
   parseSlackThreadUrl,
   parseSlackUserId,
@@ -359,5 +360,86 @@ describe("evaluateSlackWatch for a conversation", () => {
       read: { ...conversationRead, truncated: true },
     });
     expect(step?.wake?.text).toContain("More in the conversation");
+  });
+});
+
+// Shaped like a claude.ai connector search page (`response_format: "detailed"`, oldest first).
+const SEARCH_PAGE = JSON.stringify({
+  results: `# Search Results for: 
+
+## Messages (3 results)
+### Result 1 of 3
+Channel: #deploys (ID: C0AAAAAAAA1)
+From: Dev One <dev@example.com> (ID: U0DEV00001) 
+Time: 2026-12-22 16:40:00 IST
+Message_ts: 1797937800.000100
+Permalink: [link](https://acme.enterprise.slack.com/archives/C0AAAAAAAA1/p1797937800000100?thread_ts=1797930000.000200&cid=C0AAAAAAAA1)
+Text: 
+> <@U0CLAUDE01|Claude> retry the <https://ci.example.com/1|failed deploy>
+>
+> and tell <@U0PEER0001|Peer>
+
+---
+
+### Result 2 of 3
+Channel: DM (ID: D0DM000001)
+Participants: Dev One (ID: U0DEV00001), Dev One (ID: U0DEV00001)
+From: Dev One <dev@example.com> (ID: U0DEV00001) 
+Time: 2026-12-22 16:44:04 IST
+Message_ts: 1797938044.182559
+Permalink: [link](https://acme.enterprise.slack.com/archives/D0DM000001/p1797938044182559)
+Text: 
+> <@U0CLAUDE01|Claude>
+
+---
+
+### Result 3 of 3
+Channel: #deploys (ID: C0AAAAAAAA1)
+From: Dev One <dev@example.com> (ID: U0DEV00001) 
+Time: 2026-12-22 16:45:00 IST
+Message_ts: 1797938100.000300
+Permalink: [link](https://acme.enterprise.slack.com/archives/C0AAAAAAAA1/p1797938100000300)
+Text: 
+> Done.
+> *Sent using* <@U0CLAUDE01|Claude>
+
+---
+
+`,
+  pagination_info: "For the next page of results use cursor `Q1VSUkVOVF9QQUdFOjI=`\n",
+});
+
+describe("parseSlackSearchResults", () => {
+  it("reads each result's place, thread, author, text and mentions", () => {
+    const page = { content: [{ type: "text", text: SEARCH_PAGE }] };
+    expect(mcpToolCursor(page)).toBe("Q1VSUkVOVF9QQUdFOjI=");
+    const messages = parseSlackSearchResults(mcpToolText(page) ?? "");
+    expect(messages).toEqual([
+      {
+        channelId: "C0AAAAAAAA1",
+        channelName: "deploys",
+        ts: "1797937800.000100",
+        threadTs: "1797930000.000200",
+        userId: "U0DEV00001",
+        author: "Dev One",
+        text: "@Claude retry the failed deploy\n\nand tell @Peer",
+        permalink:
+          "https://acme.enterprise.slack.com/archives/C0AAAAAAAA1/p1797937800000100?thread_ts=1797930000.000200&cid=C0AAAAAAAA1",
+        mentions: ["U0CLAUDE01", "U0PEER0001"],
+        sentByClaude: false,
+      },
+      expect.objectContaining({
+        channelId: "D0DM000001",
+        channelName: null,
+        threadTs: null,
+        mentions: ["U0CLAUDE01"],
+      }),
+      // The "Sent using" line is not a mention, so a reply Claude sent never matches a mention filter.
+      expect.objectContaining({ text: "Done.", mentions: [], sentByClaude: true }),
+    ]);
+  });
+
+  it("refuses text that is not a search page", () => {
+    expect(parseSlackSearchResults("Error: not_authed")).toBeNull();
   });
 });

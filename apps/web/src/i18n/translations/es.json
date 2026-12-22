@@ -23482,5 +23482,33 @@
   "49b9761968146ee2": ["Open the Slack thread in ", ["channel"], ": ", ["title"]],
   "46ea80918c5601a6": "Stop watching the Slack thread",
   "2b14eb8c3d626202": "Watching: the agent wakes when someone replies. Click to stop.",
-  "143f6ea01a93738a": "Unlink the Slack thread"
+  "143f6ea01a93738a": "Unlink the Slack thread",
+  "49266b28b05f9f92": [
+    "Cada mensaje nuevo de Slack que encuentra la búsqueda ejecuta el prompt. Usa ",
+    ["text"],
+    ", ",
+    ["permalink"],
+    ", ",
+    ["author"],
+    " o ",
+    ["body"],
+    " en el prompt. Un mensaje en un hilo de Slack vinculado a un hilo va a ese hilo. Los mensajes que envió Claude nunca se ejecutan."
+  ],
+  "664b299e30ef7d2d": "Búsqueda de Slack",
+  "69b5cdfe922bf5ad": "Filtros de búsqueda de Slack",
+  "73377c6c60499d25": "Revisar cada",
+  "3079611f0353811f": "minutos",
+  "0f9341141a12c557": "Reaccionar con",
+  "87c65ef8907a396f": "nombre del emoji, opcional",
+  "07a92310fd860807": [
+    "Para ejecutar solo cuando un mensaje menciona a alguien, como @Claude, filtra ",
+    ["path"],
+    " igual a su ID de miembro de Slack."
+  ],
+  "f9bda749cf71a715": "Con mensaje de Slack",
+  "626df16dfe811477": "Con mensaje de Slack",
+  "c71ad7b264bfc7aa": "Configuración de Slack no válida",
+  "c106de25cdd46ad8": "Escribe una búsqueda de Slack, como from:me.",
+  "c118f7cec195b738": "Revisa Slack cada número entero de minutos, al menos 1.",
+  "beb623f188b2588a": "Escribe el nombre del emoji sin dos puntos, como eyes."
 }
