@@ -14,9 +14,10 @@ execution model.
   sweep that recovery state as temp cleanup.
 - **Routes are untrusted hints.** Only the connecting client can prove reachability. Never fall back
   to loopback when a shareable endpoint is unavailable (loopback names the client's own machine).
-  The one exception is a desktop's own SSH tunnel, offered as a link address only when the linking
-  environment is that desktop's local one; the tunnel keeps its local port across restarts so the
-  link survives them.
+  The one exception is a desktop's own SSH tunnel: clients offer it as a link address only when the
+  linking environment is that desktop's local one, and only a desktop-run server links a picked
+  machine at loopback (elsewhere any local process could answer as it and take the pairing code).
+  The tunnel keeps its local port across restarts so the link survives them.
   Verify a direct or learned route answers as the expected environment before sending credentials,
   and never let a token paired over HTTPS downgrade to plain HTTP.
 - Pull request routing trust covers the saved route set: adding or changing a route revokes trust;

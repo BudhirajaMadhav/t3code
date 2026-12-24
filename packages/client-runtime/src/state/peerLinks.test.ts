@@ -161,7 +161,7 @@ const link = (target: string, overrides: Partial<PeerLinkSummary> = {}): PeerLin
 });
 
 describe("linkThroughRoutes", () => {
-  it("offers only machines another environment reaches over a full-access link that answers", () => {
+  it("offers only machines another environment reaches over a full-access link that answers, never at its loopback", () => {
     const routes = linkThroughRoutes({
       sourceEnvironmentId: id("source"),
       hosts: [
@@ -169,7 +169,8 @@ describe("linkThroughRoutes", () => {
         {
           environmentId: id("via"),
           links: [
-            link("open"),
+            link("open", { urls: ["http://127.0.0.1:58002", "https://open.example"] }),
+            link("tunnelled", { urls: ["http://localhost:58003"] }),
             link("source"),
             link("supervised", { access: "approval-required" }),
             link("down", { status: "unreachable" }),
@@ -186,6 +187,12 @@ describe("linkThroughRoutes", () => {
         environmentId: id("open"),
         label: "open",
         urls: ["https://open.example"],
+      },
+      {
+        viaEnvironmentId: id("via"),
+        environmentId: id("tunnelled"),
+        label: "tunnelled",
+        urls: [],
       },
     ]);
   });

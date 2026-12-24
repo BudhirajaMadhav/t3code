@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   link: vi.fn(async (_request: unknown): Promise<unknown> => undefined),
   pairThrough: vi.fn(async (_request: unknown): Promise<unknown> => undefined),
   through: { allowed: false },
+  routes: new Map<string, unknown>(),
 }));
 
 vi.mock(import("~/state/use-atom-command"), async (original) => ({
@@ -38,7 +39,7 @@ vi.mock(import("~/state/peerLinks"), async (original) => {
       },
     },
     useLinkableMachines: (() => []) as never,
-    useLinkThroughRoutes: (() => new Map()) as never,
+    useLinkThroughRoutes: (() => mocks.routes) as never,
     useLinkBackOffers: (() => ({ source: null, offerFor: () => ({ kind: "none" }) })) as never,
   };
 });
@@ -64,7 +65,10 @@ const through = {
   label: "vm",
 };
 
-function renderDialog(prefill: Partial<LinkEnvironmentPrefill> = {}) {
+function renderDialog(
+  prefill: Partial<LinkEnvironmentPrefill> = {},
+  routes = new Map<string, unknown>(),
+) {
   mocks.link.mockReset();
   // Settles as a cancelled link, so the dialog stays quiet once the request is seen.
   mocks.link.mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
@@ -78,7 +82,8 @@ function renderDialog(prefill: Partial<LinkEnvironmentPrefill> = {}) {
       credential: "MINTED",
     }),
   );
-  mocks.through.allowed = prefill.through !== undefined;
+  mocks.routes = routes;
+  mocks.through.allowed = prefill.through !== undefined || routes.size > 0;
   return render(
     <AppAtomRegistryProvider>
       <LinkEnvironmentDialog
@@ -176,6 +181,36 @@ describe("LinkEnvironmentDialog", () => {
       pairingCode: "MINTED",
     });
     expect(linkInput()).not.toHaveProperty("alternateUrls");
+  });
+
+  it("asks for an address when the only route to a machine reaches it at another's loopback", async () => {
+    await using _screen = await renderDialog(
+      { choice: vmId, address: "" },
+      // What a route keeps of a link at the other machine's loopback.
+      new Map([[vmId, { ...through, urls: [] }]]),
+    );
+    mocks.pairThrough.mockResolvedValue(
+      AsyncResult.success({
+        type: "credential",
+        urls: ["http://127.0.0.1:58002"],
+        environmentId: vmId,
+        label: "vm",
+        credential: "MINTED",
+      }),
+    );
+    const linkButton = page.getByRole("button", { name: "Link", exact: true });
+    await expect.element(linkButton).toBeDisabled();
+
+    await userEvent.fill(page.getByPlaceholder("https://box.example.ts.net"), "https://vm.ts.net");
+    await userEvent.click(linkButton);
+
+    await vi.waitFor(() => expect(mocks.link).toHaveBeenCalledOnce());
+    expect(linkInput()).toMatchObject({
+      url: "https://vm.ts.net",
+      expectedEnvironmentId: vmId,
+      expectedLabel: "vm",
+      pairingCode: "MINTED",
+    });
   });
 
   it("links a typed address alone", async () => {

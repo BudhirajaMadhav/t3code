@@ -23,6 +23,7 @@ import {
 } from "effect/http";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import type * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
@@ -82,8 +83,9 @@ const serveB = (descriptor: ExecutionEnvironmentDescriptor) =>
 const makeA = (
   descriptor: ExecutionEnvironmentDescriptor,
   secrets?: typeof ServerSecretStore.layer,
+  mode?: ServerConfig.RuntimeMode,
 ) =>
-  layerLinkingEnvironment(descriptor, secrets).pipe(
+  layerLinkingEnvironment(descriptor, secrets, undefined, undefined, mode).pipe(
     Layer.build,
     Effect.map((context) => ({
       links: Context.get(context, PeerLinks.PeerLinks),
@@ -604,8 +606,17 @@ it.effect(
           access: "auto",
           expectedEnvironmentId: box.environmentId,
         });
-        // At a loopback address, as through a desktop's SSH tunnel.
         expect(linked).toMatchObject({ environmentId: box.environmentId, urls: [b.url] });
+        // A picked machine is never linked at this machine's own loopback.
+        const own = yield* a.links
+          .link({
+            url: b.url.replace("127.0.0.1", "localhost"),
+            pairingCode: pairing.credential,
+            access: "auto",
+            expectedEnvironmentId: box.environmentId,
+          })
+          .pipe(Effect.flip);
+        expect(own.message).toContain("is this machine");
         yield* probe(a);
         expect(yield* linkedSessions(impostor)).toEqual([]);
         expect(yield* Ref.get(impostor.bearers)).toEqual([]);
@@ -625,6 +636,17 @@ it.effect(
         expect(
           yield* a.links.link({ url: b.url, pairingCode: renewal.credential, access: "auto" }),
         ).toMatchObject({ urls: [b.url] });
+
+        // Except on the desktop, whose SSH tunnel to the picked machine listens there.
+        const desktop = yield* makeA(laptop, undefined, "desktop");
+        expect(
+          yield* desktop.links.link({
+            url: b.url.replace("127.0.0.1", "localhost"),
+            pairingCode: (yield* b.auth.issuePairingCredential()).credential,
+            access: "auto",
+            expectedEnvironmentId: box.environmentId,
+          }),
+        ).toMatchObject({ environmentId: box.environmentId });
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

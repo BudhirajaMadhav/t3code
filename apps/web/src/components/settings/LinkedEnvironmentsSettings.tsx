@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/link-batch";
 import {
   ANOTHER_ADDRESS,
+  isLoopbackUrl,
   type LinkPairingInput,
   linkPairing,
   staleLinkChoices,
@@ -387,9 +388,8 @@ export function LinkEnvironmentDialog({
   const canMint = pairing.kind === "mint";
   // Minting with this client's own session there comes first: it needs no third machine. A pasted
   // code wins over a route, even one that shows up after the paste.
-  const throughCandidate = pairingInput.pasted
-    ? null
-    : (prefilledThrough ?? (targetId === null || canMint ? null : (routes.get(targetId) ?? null)));
+  const route = targetId === null || canMint ? null : (routes.get(targetId) ?? null);
+  const throughCandidate = pairingInput.pasted ? null : (prefilledThrough ?? route);
   const via = useEnvironment(throughCandidate?.viaEnvironmentId ?? null);
   // The environment holding the link refuses a level this client's session there does not hold.
   const mayPairThrough = useAtomValue(
@@ -407,6 +407,9 @@ export function LinkEnvironmentDialog({
     !throughFailed.has(throughCandidate.environmentId)
       ? throughCandidate
       : null;
+  // A route whose link has no address this app may pass on links at the dialog's own addresses.
+  const throughWithoutAddress = route !== null && through === route && route.urls.length === 0;
+  const asksAddress = needsAddress && (through === null || throughWithoutAddress);
   const waiting =
     through === null && (pairing.kind === "checking" || pairing.kind === "unavailable")
       ? pairing
@@ -414,10 +417,9 @@ export function LinkEnvironmentDialog({
   const linkBack = useLinkBackOffers(environmentId, targetId === null ? [] : [targetId], open);
   const backOffer = linkBack.offerFor(targetId);
   const ready =
-    through !== null ||
-    (selected !== null &&
-      (!needsAddress || address.trim().length > 0) &&
-      (canMint || pairingCode.trim().length > 0));
+    selected !== null &&
+    (!asksAddress || address.trim().length > 0) &&
+    (through !== null || canMint || pairingCode.trim().length > 0);
   const handleOpenChange = (next: boolean) => {
     setOpen(next);
     if (!next) {
@@ -434,15 +436,15 @@ export function LinkEnvironmentDialog({
   // Settles to what to link with, or null after reporting why the linked machine gave no code.
   const resolveThrough = async (
     target: NonNullable<typeof through>,
-    saved: ReadonlyArray<string> | null,
+    own: ReadonlyArray<string> | null,
   ) => {
     const asked = await pairThrough({
       environmentId: target.viaEnvironmentId,
       input: { environmentId: target.environmentId, access },
     });
     if (asked._tag === "Success" && asked.value.type === "credential") {
-      // A link the source has stays at its own addresses, not the other machine's.
-      const [url, ...alternateUrls] = saved ?? asked.value.urls;
+      // Addresses settled here win. The other machine's stop at its loopback, which names it.
+      const [url, ...alternateUrls] = own ?? asked.value.urls.filter((url) => !isLoopbackUrl(url));
       if (url !== undefined) {
         return {
           url,
@@ -488,7 +490,9 @@ export function LinkEnvironmentDialog({
         ? null
         : await resolveThrough(
             through,
-            prefilledAddress && prefill?.saved ? [url, ...alternateUrls] : null,
+            (prefilledAddress && prefill?.saved) || throughWithoutAddress
+              ? [url, ...alternateUrls]
+              : null,
           );
     const code = through === null ? await resolvePairingCode() : null;
     const result =
@@ -622,7 +626,7 @@ export function LinkEnvironmentDialog({
                 {gt`${{ via: via?.label ?? "" }} links to ${{ target: through.label }} at full access, so it gets the pairing code. No code to paste.`}
               </p>
             ) : null}
-            {needsAddress && through === null ? (
+            {asksAddress ? (
               <label className="block space-y-1.5">
                 <span className="block text-xs font-medium text-foreground">
                   <T>Address</T>
@@ -650,9 +654,7 @@ export function LinkEnvironmentDialog({
                 ) : null}
               </label>
             ) : null}
-            {needsAddress && through === null && address.trim() ? (
-              <LinkAddressWarning address={address} />
-            ) : null}
+            {asksAddress && address.trim() ? <LinkAddressWarning address={address} /> : null}
             {selected === null || canMint || through !== null ? null : waiting !== null &&
               machine !== null ? (
               <LinkPairingWait

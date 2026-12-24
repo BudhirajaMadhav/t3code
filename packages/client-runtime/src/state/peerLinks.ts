@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+import { isLoopbackUrl } from "../linkRequest.ts";
 import {
   followLinkedThread,
   keepLinkedThreadView,
@@ -329,7 +330,8 @@ export function linkThroughRoutes(input: {
         viaEnvironmentId: host.environmentId,
         environmentId: link.environmentId,
         label: link.label,
-        urls: link.urls,
+        // Loopback there names the host's machine, never the linked one.
+        urls: link.urls.filter((url) => !isLoopbackUrl(url)),
       });
     }
   }

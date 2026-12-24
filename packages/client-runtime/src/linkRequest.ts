@@ -106,7 +106,7 @@ export interface LinkableMachine {
 }
 
 /** A loopback address names whichever machine opens it: the linking server, not this one. */
-const isLoopbackUrl = (url: string) => {
+export const isLoopbackUrl = (url: string) => {
   const hostname = parsedUrl(url)?.hostname;
   return hostname !== undefined && isLocalLoopbackHost(hostname);
 };
