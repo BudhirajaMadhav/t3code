@@ -187,6 +187,61 @@ export const ScheduledTaskWebhookSlackSource = Schema.Struct({
 });
 export type ScheduledTaskWebhookSlackSource = typeof ScheduledTaskWebhookSlackSource.Type;
 
+export const MIN_COMMAND_SOURCE_INTERVAL_SECONDS = 10;
+
+/** Fork: a shell command polled for new items. Each item with an unseen `id` is one delivery. */
+export const ScheduledTaskWebhookCommandSource = Schema.Struct({
+  run: TrimmedNonEmptyString.annotate({
+    description:
+      "Shell command. Stdout: JSON array, JSON lines or {items, cursor}; items need `id`. Cursor in $T3_SOURCE_CURSOR.",
+  }),
+  everySeconds: Schema.Int.check(
+    Schema.isGreaterThanOrEqualTo(MIN_COMMAND_SOURCE_INTERVAL_SECONDS),
+  ).annotate({ description: "Min 10." }),
+}).annotate({
+  description: "Poll a command. Body: the item. Each id runs once.",
+});
+export type ScheduledTaskWebhookCommandSource = typeof ScheduledTaskWebhookCommandSource.Type;
+
+/** Fork: when a polled source may poll. Outside it the task does not poll, so nothing is dropped. */
+export const ScheduledTaskActiveWindow = Schema.Struct({
+  weekdays: Schema.optional(
+    Schema.Array(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 6 }))),
+  ),
+  start: Schema.optional(TimeOfDay),
+  end: Schema.optional(TimeOfDay),
+  timeZone: Schema.optional(TrimmedNonEmptyString),
+  command: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "Must exit 0 too, such as an on-call check.",
+  }),
+})
+  .check(
+    Schema.makeFilter(
+      (window) =>
+        (window.start === undefined) === (window.end === undefined) ||
+        "Set both start and end, or neither.",
+    ),
+  )
+  .annotate({ description: "Poll only inside this window. Weekday 0 is Sunday." });
+export type ScheduledTaskActiveWindow = typeof ScheduledTaskActiveWindow.Type;
+
+const ScheduledTaskSourceHandler = TrimmedNonEmptyString.annotate({
+  description:
+    "Runs per polled event, JSON on stdin. First stdout line: handled, drop or escalate; later lines: a note for the agent.",
+});
+
+/** Fork: health of a polled source, kept by the server. */
+export const ScheduledTaskSourceHealth = Schema.Struct({
+  lastPolledAt: Schema.NullOr(IsoDateTime),
+  lastSuccessAt: Schema.NullOr(IsoDateTime),
+  lastError: Schema.NullOr(Schema.String),
+  consecutiveFailures: Schema.Int,
+  handled: Schema.Int,
+  escalated: Schema.Int,
+  dropped: Schema.Int,
+});
+export type ScheduledTaskSourceHealth = typeof ScheduledTaskSourceHealth.Type;
+
 const ScheduledTaskWebhookSchedule = Schema.Struct({
   type: Schema.Literal("webhook"),
   signature: Schema.NullOr(ScheduledTaskWebhookSignature),
@@ -194,6 +249,9 @@ const ScheduledTaskWebhookSchedule = Schema.Struct({
   dedupe: Schema.optional(ScheduledTaskWebhookDedupe),
   filters: Schema.optional(ScheduledTaskWebhookFilters),
   slack: Schema.optional(ScheduledTaskWebhookSlackSource),
+  command: Schema.optional(ScheduledTaskWebhookCommandSource),
+  handler: Schema.optional(ScheduledTaskSourceHandler),
+  activeWindow: Schema.optional(ScheduledTaskActiveWindow),
 }).annotate({
   description: "Run on each webhook request.",
 });
@@ -221,6 +279,11 @@ const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
   slack: Schema.optional(Schema.NullOr(ScheduledTaskWebhookSlackSource)).annotate({
     description: "Omitted: keep stored. Null: HTTP requests instead.",
   }),
+  command: Schema.optional(Schema.NullOr(ScheduledTaskWebhookCommandSource)).annotate({
+    description: "Instead of slack. Omitted: keep stored. Null: HTTP requests instead.",
+  }),
+  handler: Schema.optional(Schema.NullOr(ScheduledTaskSourceHandler)),
+  activeWindow: Schema.optional(Schema.NullOr(ScheduledTaskActiveWindow)),
 }).annotate({
   description:
     "Run per webhook request. Prompt can use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}}, {{request}}.",
@@ -274,6 +337,18 @@ export function scheduledTaskThreadMode(
   return task.threadMode ?? (task.threadId === null ? "new_thread" : "continue");
 }
 
+/** Fork: Markdown every run of the task starts with, project-relative or absolute. */
+const ScheduledTaskRulesFile = TrimmedNonEmptyString.annotate({
+  description: "Markdown file each run starts with.",
+});
+
+/** Fork: the only tools a run may call, in Claude permission-rule form. Enforced, Claude only. */
+const ScheduledTaskAllowedTools = Schema.Array(TrimmedNonEmptyString)
+  .check(Schema.isMaxLength(64))
+  .annotate({
+    description: "The only tools runs may call, such as Bash(pd incident ack:*). Claude only.",
+  });
+
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
   title: TrimmedNonEmptyString,
@@ -298,6 +373,9 @@ export const ScheduledTask = Schema.Struct({
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   /** Shell command run before each scheduled run; the run starts only if it exits 0. */
   gateScript: Schema.optional(TrimmedNonEmptyString),
+  rulesFile: Schema.optional(ScheduledTaskRulesFile),
+  allowedTools: Schema.optional(ScheduledTaskAllowedTools),
+  sourceHealth: Schema.optional(ScheduledTaskSourceHealth),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
   /** Why the task cannot run regardless of `enabled`, such as a managed policy refusing webhooks. */
   blockedByPolicy: Schema.optionalKey(Schema.String),
@@ -338,6 +416,10 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   /** Omitted: keep the stored command, or none for a new task. Null clears it. */
   gateScript: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  /** Omitted: keep stored. Null clears. */
+  rulesFile: Schema.optional(Schema.NullOr(ScheduledTaskRulesFile)),
+  /** Omitted: keep stored. Null or [] clears. */
+  allowedTools: Schema.optional(Schema.NullOr(ScheduledTaskAllowedTools)),
   createdBy: Schema.optional(OrchestrationV2Actor),
   creationSource: Schema.optional(OrchestrationV2CreationSource),
 });
@@ -379,6 +461,8 @@ export const ScheduledTaskWebhookDeliveryOutcome = Schema.Literals([
   "rate_limited",
   "expired",
   "filtered",
+  "handled",
+  "dropped",
 ]);
 export type ScheduledTaskWebhookDeliveryOutcome = typeof ScheduledTaskWebhookDeliveryOutcome.Type;
 
@@ -395,6 +479,8 @@ export const ScheduledTaskWebhookDeliverySummary = Schema.Struct({
   pendingWindow: Schema.optional(Schema.Boolean),
   missingFields: Schema.Array(Schema.String),
   error: Schema.NullOr(Schema.String),
+  /** Fork: what the handler script said about this event. */
+  note: Schema.optional(Schema.String),
 });
 export type ScheduledTaskWebhookDeliverySummary = typeof ScheduledTaskWebhookDeliverySummary.Type;
 

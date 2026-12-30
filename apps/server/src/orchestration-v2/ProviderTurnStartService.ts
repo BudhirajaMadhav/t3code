@@ -36,6 +36,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Semaphore from "effect/Semaphore";
 import * as EffectAcpErrors from "effect-acp/errors";
 
@@ -435,6 +436,10 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2Shape
 >()("t3/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
+const decodeAllowedTools = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.String)),
+);
+
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
@@ -457,6 +462,7 @@ export const layer: Layer.Layer<
   | TurnItemPositionStore.TurnItemPositionStoreV2
   | TaskFolders.TaskFolders
   | ThreadWorktreeRestore
+  | SqlClient.SqlClient
 > = Layer.effect(
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
@@ -480,6 +486,26 @@ export const layer: Layer.Layer<
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const sql = yield* SqlClient.SqlClient;
+
+    /**
+     * Fork: the tools a scheduled task's run may call, or undefined for no limit. Read at each
+     * turn, so an edit applies to the next run. Fails rather than run unlimited.
+     */
+    const scheduledTaskAllowedTools = (scheduledTaskId: string) =>
+      sql<{ readonly allowed_tools_json: string | null }>`
+        SELECT p.allowed_tools_json FROM scheduled_task_policies p
+        JOIN scheduled_tasks t ON t.task_id = p.task_id AND t.created_at = p.task_created_at
+        WHERE p.task_id = ${scheduledTaskId}
+      `.pipe(
+        Effect.map(([row]) => {
+          if (row?.allowed_tools_json == null) return undefined;
+          const tools = Option.getOrElse(decodeAllowedTools(row.allowed_tools_json), () => [
+            "(unreadable allowed tools)",
+          ]);
+          return tools.length === 0 ? undefined : tools;
+        }),
+      );
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -3246,6 +3272,31 @@ export const layer: Layer.Layer<
               }),
         ),
       );
+      const allowedTools =
+        message.scheduledTaskId === undefined
+          ? undefined
+          : yield* scheduledTaskAllowedTools(message.scheduledTaskId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: session.driver,
+                    threadId: projection.thread.id,
+                    providerThreadId: providerThread.id,
+                    runId: run.id,
+                    cause,
+                  }),
+              ),
+            );
+      // Only Claude's hook can enforce the list, so other providers refuse the run.
+      if (allowedTools !== undefined && session.driver !== CLAUDE_PROVIDER) {
+        return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+          driver: session.driver,
+          threadId: projection.thread.id,
+          providerThreadId: providerThread.id,
+          runId: run.id,
+          cause: "This scheduled task limits its tools, which only Claude providers enforce.",
+        });
+      }
       const deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
@@ -3310,6 +3361,7 @@ export const layer: Layer.Layer<
           ...(message.senderThreadId === undefined
             ? {}
             : { senderThreadId: message.senderThreadId }),
+          ...(allowedTools === undefined ? {} : { allowedTools }),
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,

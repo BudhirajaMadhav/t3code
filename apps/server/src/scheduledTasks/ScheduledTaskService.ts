@@ -18,6 +18,7 @@ import {
   type ScheduledTaskWebhookDeliveryOutcome,
   type ScheduledTaskWebhookFilter,
   type ScheduledTaskWebhookSlackSource,
+  type ScheduledTaskWebhookCommandSource,
   type ScheduledTaskListResult,
   type ScheduledTaskMutationResult,
   type ScheduledTaskRunNowInput,
@@ -41,6 +42,8 @@ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Duration from "effect/Duration";
 import * as Metric from "effect/Metric";
 import * as Layer from "effect/Layer";
@@ -169,6 +172,17 @@ interface RateWindow {
   readonly rejectedLogged: boolean;
 }
 
+/** Fork: a task script's result, or why it could not run. */
+export type TaskScriptResult =
+  | {
+      readonly _tag: "ran";
+      readonly code: number | null;
+      readonly stdout: string;
+      readonly stdoutTruncated: boolean;
+      readonly timedOut: boolean;
+    }
+  | { readonly _tag: "failed"; readonly reason: string };
+
 export interface WebhookTriggerRequest extends WebhookRequest {
   readonly hookId: string;
   readonly token: string;
@@ -180,6 +194,10 @@ export interface WebhookTriggerRequest extends WebhookRequest {
    * `targetThreadId` sends the run to that thread instead of the task's.
    */
   readonly slack?: { readonly targetThreadId: ThreadId | null };
+  /** Fork: set only by the command source poller, never from HTTP. It replaces the URL token. */
+  readonly command?: true;
+  /** Fork: the handler script's note, added to the run's prompt. */
+  readonly handlerNote?: string;
 }
 
 export type WebhookDeliveryOutcome =
@@ -217,6 +235,13 @@ const webhookFilters = (filters: ReadonlyArray<ScheduledTaskWebhookFilter> | und
   filters?.length ? { filters } : {};
 const slackSource = (slack: ScheduledTaskWebhookSlackSource | null | undefined) =>
   slack == null ? {} : { slack };
+const commandSource = (command: ScheduledTaskWebhookCommandSource | null | undefined) =>
+  command == null ? {} : { command };
+/** Fork: an upsert field where omitted keeps the stored value and null clears it. */
+const keptOrSet = <A>(input: A | null | undefined, stored: A | undefined) =>
+  input === undefined ? stored : (input ?? undefined);
+const AllowedToolsJson = Schema.fromJsonString(Schema.Array(Schema.String));
+const decodeAllowedToolsJson = Schema.decodeUnknownOption(AllowedToolsJson);
 
 const decodeTask = Schema.decodeUnknownEffect(ScheduledTask);
 const decodeTaskId = Schema.decodeUnknownOption(ScheduledTaskId);
@@ -274,6 +299,16 @@ interface ScheduledTaskRow {
   readonly gate_script: string | null;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
+  /** Fork columns, from scheduled_task_policies and scheduled_task_sources. */
+  readonly rules_file?: string | null;
+  readonly allowed_tools_json?: string | null;
+  readonly source_last_polled_at?: string | null;
+  readonly source_last_success_at?: string | null;
+  readonly source_last_error?: string | null;
+  readonly source_consecutive_failures?: number | null;
+  readonly source_handled?: number | null;
+  readonly source_escalated?: number | null;
+  readonly source_dropped?: number | null;
 }
 
 interface WebhookDeliveryRow {
@@ -292,6 +327,7 @@ interface WebhookDeliveryRow {
   readonly rendered_prompt: string | null;
   readonly pending_window: number;
   readonly error: string | null;
+  readonly note?: string | null;
 }
 
 export class ScheduledTaskService extends Context.Service<
@@ -340,13 +376,41 @@ export class ScheduledTaskService extends Context.Service<
     readonly triggerWebhook: (
       request: WebhookTriggerRequest,
     ) => Effect.Effect<WebhookTriggerResult, ScheduledTaskError>;
-    /** Fork: logs a failed Slack poll as a delivery, so the task's delivery list shows why. */
-    readonly recordSlackPollFailure: (
+    /** Fork: logs a failed source poll as a delivery, so the task's delivery list shows why. */
+    readonly recordSourcePollFailure: (
       taskId: ScheduledTaskId,
       error: string,
     ) => Effect.Effect<void, ScheduledTaskError>;
+    /** Fork: logs a polled event the handler script settled without a run. */
+    readonly recordSourceDecision: (input: {
+      readonly taskId: ScheduledTaskId;
+      readonly eventId: string;
+      readonly bodyText: string;
+      readonly outcome: "handled" | "dropped";
+      readonly note: string | null;
+    }) => Effect.Effect<void, ScheduledTaskError>;
+    /** Fork: tells list subscribers that a source's health changed. */
+    readonly publishSourceHealth: () => Effect.Effect<void>;
+    /** Fork: runs a shell command in the task's folder, as the gate script does. */
+    readonly runTaskScript: (
+      task: ScheduledTask,
+      script: string,
+      options?: {
+        readonly stdin?: string;
+        readonly env?: Readonly<Record<string, string>>;
+        readonly maxOutputBytes?: number;
+      },
+    ) => Effect.Effect<TaskScriptResult>;
   }
 >()("t3/scheduledTasks/ScheduledTaskService") {}
+
+function isValidTimeZone(timeZone: string): boolean {
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone }).resolvedOptions().timeZone !== "";
+  } catch {
+    return false;
+  }
+}
 
 function taskError(message: string, input?: { taskId?: ScheduledTaskId; cause?: unknown }) {
   return new ScheduledTaskError({
@@ -465,6 +529,13 @@ const decodeRow = Effect.fnUntraced(
     const webhook = schedule.type === "webhook" ? webhookEndpoint(row, origin) : undefined;
     const workspaceStrategy = yield* decodeWorkspaceStrategyJson(row.workspace_strategy_json);
     const modelSelection = yield* decodeModelSelectionJson(row.model_selection_json);
+    const allowedTools =
+      row.allowed_tools_json == null
+        ? []
+        : Option.getOrElse(decodeAllowedToolsJson(row.allowed_tools_json), () => []);
+    const polled =
+      schedule.type === "webhook" &&
+      (schedule.slack !== undefined || schedule.command !== undefined);
     return yield* decodeTask({
       id: row.task_id,
       title: row.title,
@@ -488,6 +559,21 @@ const decodeRow = Effect.fnUntraced(
       lastRunError: row.last_run_error,
       runCount: row.run_count,
       ...(row.gate_script === null ? {} : { gateScript: row.gate_script }),
+      ...(row.rules_file == null ? {} : { rulesFile: row.rules_file }),
+      ...(allowedTools.length === 0 ? {} : { allowedTools }),
+      ...(polled
+        ? {
+            sourceHealth: {
+              lastPolledAt: row.source_last_polled_at ?? null,
+              lastSuccessAt: row.source_last_success_at ?? null,
+              lastError: row.source_last_error ?? null,
+              consecutiveFailures: row.source_consecutive_failures ?? 0,
+              handled: row.source_handled ?? 0,
+              escalated: row.source_escalated ?? 0,
+              dropped: row.source_dropped ?? 0,
+            },
+          }
+        : {}),
       ...(webhook === undefined ? {} : { webhook }),
     });
   },
@@ -536,6 +622,58 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
   return tasks;
 });
 
+/**
+ * Fork: created at startup instead of in a numbered migration. A fork migration id would collide
+ * with upstream's next ones, and the migrator skips every id below the highest it has run.
+ */
+const ensureForkTables = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS scheduled_task_policies (
+      task_id TEXT PRIMARY KEY,
+      task_created_at TEXT NOT NULL,
+      rules_file TEXT,
+      allowed_tools_json TEXT
+    )
+  `;
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS scheduled_task_sources (
+      task_id TEXT PRIMARY KEY,
+      task_created_at TEXT NOT NULL,
+      cursor TEXT,
+      last_polled_at TEXT,
+      last_success_at TEXT,
+      last_error TEXT,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      handled_count INTEGER NOT NULL DEFAULT 0,
+      escalated_count INTEGER NOT NULL DEFAULT 0,
+      dropped_count INTEGER NOT NULL DEFAULT 0
+    )
+  `;
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS scheduled_task_source_seen (
+      task_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      PRIMARY KEY (task_id, item_id)
+    )
+  `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS scheduled_task_source_seen_expiry_idx
+    ON scheduled_task_source_seen (last_seen_at)
+  `;
+  const columns = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info('scheduled_task_webhook_deliveries')
+  `;
+  if (!columns.some((column) => column.name === "note")) {
+    yield* sql`ALTER TABLE scheduled_task_webhook_deliveries ADD COLUMN note TEXT`;
+  }
+  // Rows of tasks removed by paths that predate these tables.
+  yield* sql`DELETE FROM scheduled_task_policies WHERE task_id NOT IN (SELECT task_id FROM scheduled_tasks)`;
+  yield* sql`DELETE FROM scheduled_task_sources WHERE task_id NOT IN (SELECT task_id FROM scheduled_tasks)`;
+  yield* sql`DELETE FROM scheduled_task_source_seen WHERE task_id NOT IN (SELECT task_id FROM scheduled_tasks)`;
+});
+
 export const layer = Layer.effect(
   ScheduledTaskService,
   Effect.gen(function* () {
@@ -552,6 +690,9 @@ export const layer = Layer.effect(
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
     const processRunner = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
+    const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const pathService = yield* Effect.serviceOption(Path.Path);
+    yield* ensureForkTables.pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
     // A folder that is not a Git repository, Scratch included, cannot hold a worktree.
     // Checked at fire time too: rows saved before this fallback, or whose folder has
     // since stopped being a repository, still carry a worktree strategy. Selected tracked
@@ -603,10 +744,19 @@ export const layer = Layer.effect(
       Effect.asVoid,
     );
 
+    // Fork: policies and source state live in their own tables, matched to this incarnation of
+    // the task, so a task deleted and created again with the same id starts clean.
+    const forkJoins = sql`
+      LEFT JOIN scheduled_task_policies p
+        ON p.task_id = scheduled_tasks.task_id AND p.task_created_at = scheduled_tasks.created_at
+      LEFT JOIN scheduled_task_sources s
+        ON s.task_id = scheduled_tasks.task_id AND s.task_created_at = scheduled_tasks.created_at
+    `;
+
     const selectAllRows = () =>
       sql<ScheduledTaskRow>`
       SELECT
-        task_id,
+        scheduled_tasks.task_id AS task_id,
         title,
         prompt,
         enabled,
@@ -629,8 +779,18 @@ export const layer = Layer.effect(
         run_count,
         gate_script,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        p.rules_file,
+        p.allowed_tools_json,
+        s.last_polled_at AS source_last_polled_at,
+        s.last_success_at AS source_last_success_at,
+        s.last_error AS source_last_error,
+        s.consecutive_failures AS source_consecutive_failures,
+        s.handled_count AS source_handled,
+        s.escalated_count AS source_escalated,
+        s.dropped_count AS source_dropped
       FROM scheduled_tasks
+      ${forkJoins}
       -- Not updated_at: toggles, runs and edits rewrite it, and clients render
       -- this order as-is, so rows would move under the pointer.
       ORDER BY created_at DESC, task_id ASC
@@ -649,7 +809,7 @@ export const layer = Layer.effect(
     const getRows = (id: ScheduledTaskId) =>
       sql<ScheduledTaskRow>`
       SELECT
-        task_id,
+        scheduled_tasks.task_id AS task_id,
         title,
         prompt,
         enabled,
@@ -672,9 +832,19 @@ export const layer = Layer.effect(
         run_count,
         gate_script,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        p.rules_file,
+        p.allowed_tools_json,
+        s.last_polled_at AS source_last_polled_at,
+        s.last_success_at AS source_last_success_at,
+        s.last_error AS source_last_error,
+        s.consecutive_failures AS source_consecutive_failures,
+        s.handled_count AS source_handled,
+        s.escalated_count AS source_escalated,
+        s.dropped_count AS source_dropped
       FROM scheduled_tasks
-      WHERE task_id = ${id}
+      ${forkJoins}
+      WHERE scheduled_tasks.task_id = ${id}
     `.pipe(NodeSqliteClient.readOnly);
 
     const findTask = Effect.fn("ScheduledTaskService.findTask")(function* (id: ScheduledTaskId) {
@@ -850,10 +1020,44 @@ export const layer = Layer.effect(
         ),
       );
 
+    const savePolicy = (task: ScheduledTask) =>
+      (task.rulesFile === undefined && task.allowedTools === undefined
+        ? sql`DELETE FROM scheduled_task_policies WHERE task_id = ${task.id}`
+        : sql`
+            INSERT INTO scheduled_task_policies (task_id, task_created_at, rules_file, allowed_tools_json)
+            VALUES (
+              ${task.id},
+              ${task.createdAt},
+              ${task.rulesFile ?? null},
+              ${task.allowedTools === undefined ? null : JSON.stringify(task.allowedTools)}
+            )
+            ON CONFLICT (task_id) DO UPDATE SET
+              task_created_at = excluded.task_created_at,
+              rules_file = excluded.rules_file,
+              allowed_tools_json = excluded.allowed_tools_json
+          `
+      ).pipe(
+        Effect.asVoid,
+        Effect.mapError((cause) =>
+          taskError("Could not save schedule task.", { taskId: task.id, cause }),
+        ),
+      );
+
+    const deleteForkRows = (id: string) =>
+      Effect.all(
+        [
+          sql`DELETE FROM scheduled_task_policies WHERE task_id = ${id}`,
+          sql`DELETE FROM scheduled_task_sources WHERE task_id = ${id}`,
+          sql`DELETE FROM scheduled_task_source_seen WHERE task_id = ${id}`,
+        ],
+        { discard: true },
+      );
+
     const deleteRow = (id: ScheduledTaskId) =>
       sql
         .withTransaction(
           sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
+            Effect.andThen(deleteForkRows(id)),
             Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
           ),
         )
@@ -1136,11 +1340,10 @@ export const layer = Layer.effect(
       );
 
     // Passed: exit 0. Skipped: any other exit. A string: the command could not finish.
-    const checkGate = Effect.fn("ScheduledTaskService.checkGate")(function* (
+    /** The folder a task's runs work in, and its project root to fall back to. */
+    const taskFolder = Effect.fn("ScheduledTaskService.taskFolder")(function* (
       task: ScheduledTask,
-      script: string,
     ) {
-      if (Option.isNone(processRunner)) return "Gate scripts cannot run on this server.";
       // A bound run works in its thread's folder, whatever strategy the task saved.
       const thread =
         task.threadId === null
@@ -1149,7 +1352,7 @@ export const layer = Layer.effect(
               .getThreadShell(ThreadId.make(task.threadId))
               .pipe(Effect.orElseSucceed(() => null));
       if (task.threadId !== null && thread === null) {
-        return "Could not find the thread for the gate script.";
+        return { _tag: "failed" as const, reason: "Could not find the task's thread." };
       }
       const [project] = yield* sql<{ readonly workspace_root: string }>`
         SELECT workspace_root FROM projection_projects
@@ -1166,32 +1369,98 @@ export const layer = Layer.effect(
             ? task.workspaceStrategy.worktreePath
             : null;
       const cwd = worktreePath ?? root;
-      if (cwd === undefined) return "Could not find the project folder for the gate script.";
+      if (cwd === undefined) {
+        return { _tag: "failed" as const, reason: "Could not find the task's project folder." };
+      }
+      return { _tag: "found" as const, cwd, root, bound: thread !== null };
+    });
+
+    const runTaskScript: ScheduledTaskService["Service"]["runTaskScript"] = Effect.fn(
+      "ScheduledTaskService.runTaskScript",
+    )(function* (task, script, options) {
+      if (Option.isNone(processRunner)) {
+        return { _tag: "failed", reason: "Scripts cannot run on this server." } as const;
+      }
+      const folder = yield* taskFolder(task);
+      if (folder._tag === "failed") return folder;
       const shell = (yield* HostProcess.isWindows) ? "cmd.exe" : "/bin/sh";
-      const runIn = (folder: string) =>
+      const runIn = (cwd: string) =>
         processRunner.value.run({
           command: shell,
           args: [script],
           shell: true,
-          cwd: folder,
+          cwd,
           timeout: GATE_TIMEOUT,
           timeoutBehavior: "timedOutResult",
-          maxOutputBytes: 4096,
+          maxOutputBytes: options?.maxOutputBytes ?? 4096,
           outputMode: "truncate",
+          ...(options?.stdin === undefined ? {} : { stdin: options.stdin }),
+          ...(options?.env === undefined ? {} : { env: { ...process.env, ...options.env } }),
         });
-      const result = yield* runIn(cwd).pipe(
+      const result = yield* runIn(folder.cwd).pipe(
         // Storage cleanup removes a thread's worktree but keeps its path; only the run recreates it.
         Effect.catchTags({
           ProcessSpawnError: (error) =>
-            thread !== null && root !== undefined && root !== cwd
-              ? runIn(root)
+            folder.bound && folder.root !== undefined && folder.root !== folder.cwd
+              ? runIn(folder.root)
               : Effect.fail(error),
         }),
         Effect.result,
       );
-      if (Result.isFailure(result)) return `Gate script could not run: ${result.failure.message}`;
-      if (result.success.timedOut) return `Gate script timed out after ${GATE_TIMEOUT}.`;
-      return result.success.code === 0 ? "passed" : "skipped";
+      if (Result.isFailure(result)) {
+        return { _tag: "failed", reason: `Could not run: ${result.failure.message}` } as const;
+      }
+      if (result.success.timedOut) {
+        return { _tag: "failed", reason: `Timed out after ${GATE_TIMEOUT}.` } as const;
+      }
+      return {
+        _tag: "ran",
+        code: result.success.code,
+        stdout: result.success.stdout,
+        stdoutTruncated: result.success.stdoutTruncated,
+        timedOut: false,
+      } as const;
+    });
+
+    const checkGate = Effect.fn("ScheduledTaskService.checkGate")(function* (
+      task: ScheduledTask,
+      script: string,
+    ) {
+      const result = yield* runTaskScript(task, script);
+      if (result._tag === "failed") return `Gate script: ${result.reason}`;
+      return result.code === 0 ? "passed" : "skipped";
+    });
+
+    /** Fork: the task's rules file in front of the prompt. Fails the run if it cannot be read. */
+    const withRules = Effect.fn("ScheduledTaskService.withRules")(function* (
+      task: ScheduledTask,
+      prompt: string,
+    ) {
+      if (task.rulesFile === undefined) return prompt;
+      if (Option.isNone(fileSystem) || Option.isNone(pathService)) {
+        return yield* taskError("Rules files cannot be read on this server.", { taskId: task.id });
+      }
+      const { isAbsolute, join } = pathService.value;
+      const folder = yield* taskFolder(task);
+      const base = folder._tag === "found" ? (folder.root ?? folder.cwd) : undefined;
+      const path = isAbsolute(task.rulesFile)
+        ? task.rulesFile
+        : base === undefined
+          ? undefined
+          : join(base, task.rulesFile);
+      if (path === undefined) {
+        return yield* taskError(`Could not find the folder for rules file ${task.rulesFile}.`, {
+          taskId: task.id,
+        });
+      }
+      const rules = yield* fileSystem.value
+        .readFileString(path)
+        .pipe(
+          Effect.mapError((cause) =>
+            taskError(`Could not read rules file ${path}.`, { taskId: task.id, cause }),
+          ),
+        );
+      return `Rules for this task (from ${task.rulesFile}):\n\n${rules.trim()}\n\n---\n\n${prompt}`;
     });
 
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
@@ -1329,13 +1598,14 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
-        const prompt = webhook?.prompt ?? active.prompt;
+        const basePrompt = webhook?.prompt ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
 
         // A bound thread can move to another project (No project to a project) while
         // this fires. Follow it; one move needs at most two retries. Same ids replay safely.
         const linkedThreadId = webhook?.threadId;
         const sendBound = (
+          prompt: string,
           threadId: ThreadId,
           projectId: ProjectId,
           retries: number,
@@ -1366,7 +1636,7 @@ export const layer = Layer.effect(
                         Effect.flatMap((shell) =>
                           shell === null || shell.projectId === projectId
                             ? Effect.fail(error)
-                            : sendBound(threadId, shell.projectId, retries - 1),
+                            : sendBound(prompt, threadId, shell.projectId, retries - 1),
                         ),
                       ),
               }),
@@ -1378,8 +1648,11 @@ export const layer = Layer.effect(
         const result =
           boundThreadId === null
             ? yield* Effect.exit(
-                resolveWorkspaceStrategy(active.projectId, active.workspaceStrategy).pipe(
-                  Effect.flatMap((workspaceStrategy) =>
+                Effect.all([
+                  withRules(active, basePrompt),
+                  resolveWorkspaceStrategy(active.projectId, active.workspaceStrategy),
+                ]).pipe(
+                  Effect.flatMap(([prompt, workspaceStrategy]) =>
                     threadLaunch.launch({
                       commandId,
                       projectId: active.projectId,
@@ -1408,7 +1681,10 @@ export const layer = Layer.effect(
             : yield* Effect.exit(
                 // The stored selection only seeds fresh threads. A bound run
                 // follows the thread's current provider, so it passes none.
-                sendBound(boundThreadId, active.projectId, 2).pipe(Effect.as(boundThreadId)),
+                withRules(active, basePrompt).pipe(
+                  Effect.flatMap((prompt) => sendBound(prompt, boundThreadId, active.projectId, 2)),
+                  Effect.as(boundThreadId),
+                ),
               );
 
         const runSucceeded = result._tag === "Success";
@@ -1857,6 +2133,55 @@ export const layer = Layer.effect(
           ? managedRuntimeModeDenial(managedPolicy.summary, input.runtimeMode)
           : undefined;
       if (modeDenial !== undefined) return yield* taskError(modeDenial, { taskId: id });
+      // Fork: each source field is kept when omitted and cleared by null, like `slack`.
+      const storedWebhook =
+        existingTask?.schedule.type === "webhook" ? existingTask.schedule : null;
+      const sourceFields =
+        input.schedule.type !== "webhook"
+          ? {}
+          : (() => {
+              const { slack: slackIn, command: commandIn } = input.schedule;
+              // Setting one source replaces the other stored one.
+              const slack =
+                commandIn != null && slackIn === undefined
+                  ? undefined
+                  : keptOrSet(slackIn, storedWebhook?.slack);
+              const command =
+                slackIn != null && commandIn === undefined
+                  ? undefined
+                  : keptOrSet(commandIn, storedWebhook?.command);
+              const handler = keptOrSet(input.schedule.handler, storedWebhook?.handler);
+              const activeWindow = keptOrSet(
+                input.schedule.activeWindow,
+                storedWebhook?.activeWindow,
+              );
+              return {
+                ...slackSource(slack),
+                ...commandSource(command),
+                ...(handler === undefined ? {} : { handler }),
+                ...(activeWindow === undefined ? {} : { activeWindow }),
+              };
+            })();
+      if ("slack" in sourceFields && "command" in sourceFields) {
+        return yield* taskError("A task reads Slack or a command, not both.", { taskId: id });
+      }
+      if (
+        ("handler" in sourceFields || "activeWindow" in sourceFields) &&
+        !("slack" in sourceFields) &&
+        !("command" in sourceFields)
+      ) {
+        return yield* taskError(
+          "A handler script and an active window need a Slack or command source.",
+          {
+            taskId: id,
+          },
+        );
+      }
+      const timeZone =
+        "activeWindow" in sourceFields ? sourceFields.activeWindow?.timeZone : undefined;
+      if (timeZone !== undefined && !isValidTimeZone(timeZone)) {
+        return yield* taskError(`Unknown time zone: ${timeZone}.`, { taskId: id });
+      }
       // Keep the existing next_run_at when the schedule itself is untouched:
       // editing a title or prompt must not postpone (or resurrect) a due
       // run — only schedule/enabled changes restart the clock.
@@ -1888,13 +2213,7 @@ export const layer = Layer.effect(
                     : undefined),
               ),
               // Fork: omitted keeps the stored source, so a client without Slack triggers keeps it.
-              ...slackSource(
-                input.schedule.slack === undefined
-                  ? existingTask?.schedule.type === "webhook"
-                    ? existingTask.schedule.slack
-                    : undefined
-                  : input.schedule.slack,
-              ),
+              ...sourceFields,
             }
           : input.schedule.type === "once"
             ? { type: "once", runAt: iso(DateTime.makeUnsafe(input.schedule.runAt)) }
@@ -1944,6 +2263,8 @@ export const layer = Layer.effect(
         yield* requireFutureOnce({ enabled: input.enabled, schedule }, now, id);
       const gateScript =
         input.gateScript === undefined ? existingTask?.gateScript : input.gateScript;
+      const rulesFile = keptOrSet(input.rulesFile, existingTask?.rulesFile);
+      const allowedTools = keptOrSet(input.allowedTools, existingTask?.allowedTools) ?? [];
       const task: ScheduledTask = {
         id,
         title: input.title,
@@ -1969,6 +2290,8 @@ export const layer = Layer.effect(
         lastRunError: existingTask?.lastRunError ?? null,
         runCount: existingTask?.runCount ?? 0,
         ...(gateScript == null ? {} : { gateScript }),
+        ...(rulesFile === undefined ? {} : { rulesFile }),
+        ...(allowedTools.length === 0 ? {} : { allowedTools }),
       };
       yield* saveTask(
         task,
@@ -1977,6 +2300,7 @@ export const layer = Layer.effect(
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
       );
+      yield* savePolicy(task);
       yield* notifyChanged;
       return { task: (yield* findTask(id)) ?? task };
     });
@@ -2173,6 +2497,7 @@ export const layer = Layer.effect(
       pendingWindow: row.outcome === "accepted" && row.pending_window === 1,
       missingFields: Option.getOrElse(decodeMissingFieldsJson(row.missing_fields_json), () => []),
       error: row.error,
+      ...(row.note == null ? {} : { note: row.note }),
     });
 
     const listWebhookDeliveries: ScheduledTaskService["Service"]["listWebhookDeliveries"] = (
@@ -2252,7 +2577,7 @@ export const layer = Layer.effect(
 
     // Each suppression bucket retains its own rows, never real run history.
     const deliveryBucket = (outcome: string, error: string | undefined) =>
-      outcome === "filtered"
+      outcome === "filtered" || outcome === "handled" || outcome === "dropped"
         ? "filtered"
         : outcome === "duplicate" ||
             outcome === "coalesced" ||
@@ -2264,7 +2589,8 @@ export const layer = Layer.effect(
       taskId: string,
       retentionBucket: ReturnType<typeof deliveryBucket>,
     ) => {
-      const rowBucket = sql.literal(`CASE WHEN outcome = 'filtered' THEN 'filtered'
+      const rowBucket =
+        sql.literal(`CASE WHEN outcome IN ('filtered', 'handled', 'dropped') THEN 'filtered'
         WHEN outcome IN ('duplicate', 'coalesced', 'rate_limited') OR error = 'The filled-in prompt is too long.' THEN 'dedupe'
         ELSE 'main' END`);
       return sql`
@@ -2289,6 +2615,7 @@ export const layer = Layer.effect(
       readonly missing: ReadonlyArray<string>;
       readonly renderedPrompt: string | null;
       readonly error?: string;
+      readonly note?: string;
     }) => {
       const { truncated, body: loggedBody } = deliveryRequestBody(input.request);
       return sql
@@ -2299,7 +2626,7 @@ export const layer = Layer.effect(
               INSERT INTO scheduled_task_webhook_deliveries (
                 delivery_id, task_id, received_at, method, query, headers_json, body,
                 body_bytes, body_truncated, outcome, signature_verified,
-                missing_fields_json, rendered_prompt, error
+                missing_fields_json, rendered_prompt, error, note
               )
               SELECT
                 ${input.id}, ${input.taskId}, ${input.receivedAt}, ${input.request.method},
@@ -2309,7 +2636,7 @@ export const layer = Layer.effect(
                 ${input.request.body.byteLength}, ${truncated ? 1 : 0}, ${input.outcome},
                 ${input.signatureVerified ? 1 : 0}, ${encodeMissingFieldsJson(input.missing)},
                 ${input.renderedPrompt === null ? null : loggedWebhookPrompt(input.renderedPrompt)},
-                ${input.error ?? null}
+                ${input.error ?? null}, ${input.note ?? null}
               WHERE EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${input.taskId})
               -- A held request retried after a rate limit reuses its relay
               -- delivery id; the newer attempt replaces the logged one.
@@ -2563,6 +2890,7 @@ export const layer = Layer.effect(
         row === undefined ||
         row.webhook_token === null ||
         (request.slack === undefined &&
+          request.command === undefined &&
           !(yield* constantTimeEquals(request.token, row.webhook_token).pipe(
             Effect.provideService(Digest.Digest, digest),
           )))
@@ -2575,6 +2903,8 @@ export const layer = Layer.effect(
       if (schedule.type !== "webhook") return yield* notFound;
       // Fork: a Slack task takes only its poller's deliveries, and the poller only Slack tasks'.
       if ((schedule.slack === undefined) !== (request.slack === undefined)) return yield* notFound;
+      if ((schedule.command === undefined) !== (request.command === undefined))
+        return yield* notFound;
 
       const now = yield* localNow;
       // Anyone can reach the tunnel directly and set the relay's header, so
@@ -2825,7 +3155,16 @@ export const layer = Layer.effect(
             Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
             Effect.mapError((cause) => taskError("Could not generate frame id.", { cause })),
           );
-          const rendered = renderWebhookPrompt(task.prompt, request, frameId);
+          const templated = renderWebhookPrompt(task.prompt, request, frameId);
+          // ponytail: the note joins only immediate runs; a dedupe window re-renders from the
+          // stored request without it. Carry it in the pending row if command tasks need dedupe.
+          const rendered =
+            request.handlerNote === undefined
+              ? templated
+              : {
+                  ...templated,
+                  prompt: `${templated.prompt}\n\nHandler note: ${request.handlerNote}`,
+                };
           // Providers trim the prompt before checking, so whitespace around
           // it is free.
           if (rendered.prompt.trim().length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) {
@@ -2938,34 +3277,52 @@ export const layer = Layer.effect(
       );
     });
 
-    const recordSlackPollFailure: ScheduledTaskService["Service"]["recordSlackPollFailure"] =
-      Effect.fn("ScheduledTaskService.recordSlackPollFailure")(function* (taskId, error) {
+    const sourceRequest = (taskId: ScheduledTaskId, bodyText: string) => ({
+      hookId: taskId,
+      token: "",
+      method: "POLL",
+      path: "",
+      query: "",
+      headers: { "content-type": "application/json" },
+      body: new TextEncoder().encode(bodyText),
+      bodyText,
+    });
+
+    const recordSourcePollFailure: ScheduledTaskService["Service"]["recordSourcePollFailure"] =
+      Effect.fn("ScheduledTaskService.recordSourcePollFailure")(function* (taskId, error) {
         const uuid = yield* random
           .uuidV4()
           .pipe(
             Effect.mapError((cause) => taskError("Could not generate delivery id.", { cause })),
           );
         yield* recordDelivery({
-          id: `delivery:slack-poll:${uuid}`,
+          id: `delivery:source-poll:${uuid}`,
           taskId,
           receivedAt: iso(yield* localNow),
-          request: {
-            hookId: taskId,
-            token: "",
-            method: "SLACK",
-            path: "",
-            query: "",
-            headers: {},
-            body: new Uint8Array(),
-            bodyText: "",
-          },
+          request: sourceRequest(taskId, ""),
           outcome: "dispatch_failed",
           signatureVerified: false,
           missing: [],
           renderedPrompt: null,
-          error: `Slack search failed: ${error}`,
+          error,
         });
       });
+
+    const recordSourceDecision: ScheduledTaskService["Service"]["recordSourceDecision"] = Effect.fn(
+      "ScheduledTaskService.recordSourceDecision",
+    )(function* (input) {
+      yield* recordDelivery({
+        id: `delivery:relay:source:${input.taskId}:${input.eventId}`,
+        taskId: input.taskId,
+        receivedAt: iso(yield* localNow),
+        request: sourceRequest(input.taskId, input.bodyText),
+        outcome: input.outcome,
+        signatureVerified: false,
+        missing: [],
+        renderedPrompt: null,
+        ...(input.note === null ? {} : { note: input.note }),
+      });
+    });
 
     const dispatchPending = Effect.fn("ScheduledTaskService.dispatchPendingWebhooks", {
       attributes: routineSpan,
@@ -3100,7 +3457,12 @@ export const layer = Layer.effect(
       listWebhookDeliveries,
       getWebhookDelivery,
       triggerWebhook,
-      recordSlackPollFailure,
+      recordSourcePollFailure,
+      recordSourceDecision,
+      runTaskScript,
+      publishSourceHealth: Effect.fn("ScheduledTaskService.publishSourceHealth")(function* () {
+        yield* PubSub.publish(changesPubSub, undefined);
+      }),
     });
   }),
 );

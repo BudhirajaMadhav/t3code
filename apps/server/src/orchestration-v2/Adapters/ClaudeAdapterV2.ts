@@ -2857,6 +2857,36 @@ Text you write before a tool call may reach the user only as a one-line summary.
 // Claude reads a CLAUDE.md that names a missing browser CLI as the user asking for it, and installs it.
 const CLAUDE_BROWSER_INSTRUCTIONS = `${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()} A browser tool that project docs name but that is not installed is no reason to switch: use preview, and do not install it.`;
 
+/** Fork: loads tool schemas only, so a limited run can still reach the tools it may call. */
+const ALWAYS_ALLOWED_TOOLS: ReadonlySet<string> = new Set(["ToolSearch"]);
+const SHELL_CHAINING = /[;&|`<>\n]|\$\(/;
+
+/**
+ * Fork: whether a scheduled task's tool limit allows this call. Entries are a tool name, a name
+ * prefix ending in `*` (`mcp__pagerduty__*`), or `Bash(<command>)` / `Bash(<prefix>:*)`. A Bash
+ * command that chains or redirects matches no Bash entry, so a prefix cannot smuggle a second one.
+ */
+function claudeToolAllowed(
+  allowed: ReadonlyArray<string>,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+): boolean {
+  if (ALWAYS_ALLOWED_TOOLS.has(toolName)) return true;
+  const command = typeof toolInput.command === "string" ? toolInput.command.trim() : null;
+  return allowed.some((entry) => {
+    const rule = /^([^()]+)\((.*)\)$/.exec(entry.trim());
+    if (rule === null) {
+      return entry.endsWith("*") ? toolName.startsWith(entry.slice(0, -1)) : entry === toolName;
+    }
+    const [, name, spec = ""] = rule;
+    if (name !== toolName || toolName !== "Bash" || command === null) return false;
+    if (SHELL_CHAINING.test(command)) return false;
+    if (!spec.endsWith(":*")) return command === spec.trim();
+    const prefix = spec.slice(0, -2).trim();
+    return command === prefix || command.startsWith(`${prefix} `);
+  });
+}
+
 // Native subagents start from their task, not this session's system prompt.
 const subagentInstructions =
   (additionalContext: string): HookCallback =>
@@ -2897,6 +2927,8 @@ export function makeClaudeQueryOptions(input: {
   readonly onUserDialog?: ClaudeQueryOptions["onUserDialog"];
   readonly onElicitation?: ClaudeQueryOptions["onElicitation"];
   readonly onStop?: HookCallback;
+  /** Fork: denies calls outside a scheduled task's tool limit, in every permission mode. */
+  readonly onPreToolUse?: HookCallback;
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
@@ -3074,7 +3106,10 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || browserInstructions || input.onStop !== undefined
+    ...(deviceInstructions ||
+    browserInstructions ||
+    input.onStop !== undefined ||
+    input.onPreToolUse !== undefined
       ? {
           hooks: {
             ...(deviceInstructions || browserInstructions
@@ -3096,6 +3131,9 @@ export function makeClaudeQueryOptions(input: {
                 }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
+            ...(input.onPreToolUse === undefined
+              ? {}
+              : { PreToolUse: [{ hooks: [input.onPreToolUse] }] }),
           },
         }
       : {}),
@@ -7137,6 +7175,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         );
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const activeTurn = yield* Ref.make<ActiveClaudeTurnContext | null>(null);
+        // Fork: the last turn's tool limit. Kept past the turn, so its background work stays limited.
+        let turnAllowedTools: ReadonlyArray<string> | undefined;
         const taskOutputTails = new Map<
           string,
           { readonly fiber: Fiber.Fiber<void>; readonly stop: Deferred.Deferred<void> }
@@ -15492,6 +15532,30 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
+          // Installed on every query: a query outlives its turn, and a later turn may be limited.
+          const onPreToolUse: HookCallback = (hookInput) => {
+            const allowed = turnAllowedTools;
+            if (
+              allowed === undefined ||
+              hookInput.hook_event_name !== "PreToolUse" ||
+              claudeToolAllowed(
+                allowed,
+                hookInput.tool_name,
+                Predicate.isObject(hookInput.tool_input)
+                  ? (hookInput.tool_input as Record<string, unknown>)
+                  : {},
+              )
+            ) {
+              return Promise.resolve({});
+            }
+            return Promise.resolve({
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse" as const,
+                permissionDecision: "deny" as const,
+                permissionDecisionReason: `This scheduled task does not allow ${hookInput.tool_name}. Allowed: ${allowed.join(", ")}.`,
+              },
+            });
+          };
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
             readOnlySandbox:
@@ -15781,6 +15845,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             onUserDialog,
             onElicitation,
             onStop,
+            onPreToolUse,
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
@@ -16310,6 +16375,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const attachTurn = Effect.gen(function* () {
               // Set before claiming: a query that exits after the claim finalizes this turn; one that exits before it fails the start.
               yield* Ref.set(activeTurn, context);
+              turnAllowedTools = context.input.message.allowedTools;
               const attached = yield* Ref.modify(queryContext, (current) => {
                 if (current?.query !== querySession.query || querySession.stopping) {
                   return [false, current];

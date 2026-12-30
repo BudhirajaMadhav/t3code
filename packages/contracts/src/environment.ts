@@ -241,6 +241,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   scheduledTaskGateScripts: Schema.optionalKey(Schema.Boolean),
   /** Fork: server polls Slack for webhook tasks with a `slack` source; other servers drop it. */
   scheduledTaskSlackTriggers: Schema.optionalKey(Schema.Boolean),
+  /** Fork: command sources, handler scripts, active windows, rules files and tool limits. */
+  scheduledTaskCommandSources: Schema.optionalKey(Schema.Boolean),
   /** Server can transcribe 16 kHz mono PCM audio on the environment machine. */
   voiceTranscription: Schema.optionalKey(Schema.Boolean),
   cloudVoiceTranscription: Schema.optionalKey(Schema.Boolean),

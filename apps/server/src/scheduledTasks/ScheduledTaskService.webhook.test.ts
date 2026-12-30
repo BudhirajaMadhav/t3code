@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   type ManagedPolicyDocument,
@@ -10,6 +11,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as FileSystem from "effect/FileSystem";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -27,7 +29,9 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
+import * as TaskSourcePoller from "./TaskSourcePoller.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 
@@ -108,6 +112,7 @@ const withService = <A, E>(
     readonly workers?: Map<string, Effect.Effect<void>>;
     readonly policy?: ManagedPolicyDocument;
     readonly sendToThread?: ThreadManagementService.ThreadManagementService["Service"]["sendToThread"];
+    readonly run?: ProcessRunner.ProcessRunner["Service"]["run"];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -189,6 +194,10 @@ const withService = <A, E>(
         Effect.succeed({ relayHookBaseUrl: options.relayHookBaseUrl ?? null }),
       ),
       ManagedPolicy.layerTest(options.policy),
+      NodeServices.layer,
+      options.run === undefined
+        ? Layer.empty
+        : Layer.mock(ProcessRunner.ProcessRunner)({ run: options.run }),
     );
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -872,7 +881,7 @@ it.effect("main retention keeps fifty runs and preserves filtered and dedupe buc
         yield* sql`WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 20)
         INSERT INTO scheduled_task_webhook_deliveries
         SELECT ${outcome} || n.value, d.task_id, d.received_at, d.method, d.query, d.headers_json, d.body,
-          d.body_bytes, d.body_truncated, ${outcome}, d.signature_verified, d.missing_fields_json, d.rendered_prompt, d.error
+          d.body_bytes, d.body_truncated, ${outcome}, d.signature_verified, d.missing_fields_json, d.rendered_prompt, d.error, d.note
         FROM n CROSS JOIN (SELECT * FROM scheduled_task_webhook_deliveries WHERE outcome = 'accepted' LIMIT 1) d`;
       }
       for (let i = 0; i < 59; i++) {
@@ -970,4 +979,230 @@ it.effect("checks filters after the signature and max age, and runs only matchin
       ]);
     }),
   ),
+);
+
+const commandTaskInput = (overrides: Record<string, unknown> = {}) =>
+  webhookTaskInput({
+    id: "scheduled-task:pagerduty",
+    prompt: "Triage page: {{body.title}}",
+    workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+    schedule: {
+      type: "webhook",
+      command: { run: "pd incident list --json", everySeconds: 10 },
+      handler: "./triage.sh",
+    },
+    ...overrides,
+  });
+
+/** Answers the source command with `items` and the handler by the event's title. */
+const fakeScripts =
+  (items: () => ReadonlyArray<Record<string, unknown>>, calls: Array<string>) =>
+  (input: ProcessRunner.ProcessRunInput) =>
+    Effect.sync(() => {
+      const script = input.args[0] ?? "";
+      calls.push(script);
+      const stdout =
+        script === "pd incident list --json"
+          ? JSON.stringify(items())
+          : input.stdin?.includes("noise")
+            ? "handled\nauto-acked noise"
+            : "escalate\ncheck the db";
+      return { code: 0, stdout, stdoutTruncated: false, timedOut: false } as never;
+    });
+
+it.effect(
+  "a command source settles handled events without a run, escalates with the note, and runs each id once across restarts",
+  () => {
+    const calls: Array<string> = [];
+    let items: ReadonlyArray<Record<string, unknown>> = [
+      { id: "P1", title: "noise" },
+      { id: 2, title: "db down" },
+    ];
+    return withService(
+      ({ service, launches, sql }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(yield* commandTaskInput());
+          // HTTP requests never reach a command task, even with its URL token.
+          assert.equal((yield* service.triggerWebhook(requestFor(task)))._tag, "not_found");
+
+          const startPoller = Effect.gen(function* () {
+            yield* (yield* TaskSourcePoller.TaskSourcePoller).start();
+            yield* TestClock.adjust("10 seconds");
+          }).pipe(
+            Effect.provide(
+              TaskSourcePoller.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Layer.succeed(ScheduledTaskService.ScheduledTaskService, service),
+                    Layer.succeed(SqlClient.SqlClient, sql),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* startPoller;
+              const launched = yield* Queue.take(launches);
+              assert.include(launched.initialMessage?.text ?? "", "db down");
+              assert.include(launched.initialMessage?.text ?? "", "Handler note: check the db");
+            }),
+          );
+
+          const { deliveries } = yield* service.listWebhookDeliveries({
+            id: task.id,
+            acceptAnyOutcome: true,
+          });
+          const handled = deliveries.find((delivery) => delivery.outcome === "handled");
+          assert.equal(handled?.note, "auto-acked noise");
+          assert.isDefined(deliveries.find((delivery) => delivery.outcome === "accepted"));
+          const health = (yield* service.find(task.id))?.sourceHealth;
+          assert.deepStrictEqual(
+            { handled: health?.handled, escalated: health?.escalated, error: health?.lastError },
+            { handled: 1, escalated: 1, error: null },
+          );
+
+          // A new poller (as after a restart) skips both ids; only the new one runs.
+          items = [...items, { id: "P3", title: "api errors" }];
+          const handlerRuns = calls.filter((call) => call === "./triage.sh").length;
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* startPoller;
+              const launched = yield* Queue.take(launches);
+              assert.include(launched.initialMessage?.text ?? "", "api errors");
+            }),
+          );
+          assert.equal(calls.filter((call) => call === "./triage.sh").length, handlerRuns + 1);
+          assert.equal(yield* Queue.size(launches), 0);
+          assert.equal((yield* service.find(task.id))?.sourceHealth?.escalated, 2);
+        }),
+      { run: (input) => fakeScripts(() => items, calls)(input) },
+    );
+  },
+);
+
+it.effect("a failing source command counts failures and logs each new error once", () =>
+  withService(
+    ({ service, sql }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(yield* commandTaskInput());
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            // The first sweep polls at start, then one per 10 seconds.
+            yield* (yield* TaskSourcePoller.TaskSourcePoller).start();
+            yield* TestClock.adjust("10 seconds");
+          }).pipe(
+            Effect.provide(
+              TaskSourcePoller.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Layer.succeed(ScheduledTaskService.ScheduledTaskService, service),
+                    Layer.succeed(SqlClient.SqlClient, sql),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        const health = (yield* service.find(task.id))?.sourceHealth;
+        assert.equal(health?.consecutiveFailures, 2);
+        assert.equal(health?.lastError, "Source command failed: Exited 1.");
+        const { deliveries } = yield* service.listWebhookDeliveries({
+          id: task.id,
+          acceptAnyOutcome: true,
+        });
+        assert.deepStrictEqual(
+          deliveries.map((delivery) => delivery.error),
+          ["Source command failed: Exited 1."],
+        );
+      }),
+    {
+      run: () =>
+        Effect.succeed({ code: 1, stdout: "", stdoutTruncated: false, timedOut: false } as never),
+    },
+  ),
+);
+
+it.effect("saves sources, rules and allowed tools: omitted keeps, null clears", () =>
+  withService(({ service }) =>
+    Effect.gen(function* () {
+      const { task } = yield* service.upsert(
+        yield* commandTaskInput({ allowedTools: ["Bash(pd incident ack:*)"] }),
+      );
+      assert.deepStrictEqual(task.allowedTools, ["Bash(pd incident ack:*)"]);
+      assert.deepStrictEqual(task.sourceHealth?.handled, 0);
+
+      // Omitted fields keep the stored source, handler and tool limit.
+      const kept = yield* service.upsert(
+        yield* commandTaskInput({ schedule: { type: "webhook" } }),
+      );
+      assert.equal(
+        kept.task.schedule.type === "webhook" && kept.task.schedule.command?.run,
+        "pd incident list --json",
+      );
+      assert.deepStrictEqual(kept.task.allowedTools, ["Bash(pd incident ack:*)"]);
+
+      // Setting Slack replaces the command; both at once is refused.
+      const slack = { query: "in:#oncall", pollEveryMs: 60_000 };
+      const both = yield* service
+        .upsert(
+          yield* commandTaskInput({
+            schedule: { type: "webhook", slack, command: { run: "x", everySeconds: 10 } },
+          }),
+        )
+        .pipe(Effect.flip);
+      assert.include(both.message, "not both");
+      const swapped = yield* service.upsert(
+        yield* commandTaskInput({ schedule: { type: "webhook", slack }, allowedTools: null }),
+      );
+      assert.isTrue(
+        swapped.task.schedule.type === "webhook" &&
+          swapped.task.schedule.command === undefined &&
+          swapped.task.schedule.slack?.query === "in:#oncall",
+      );
+      assert.isUndefined(swapped.task.allowedTools);
+
+      const noSource = yield* service
+        .upsert(
+          yield* webhookTaskInput({
+            id: "scheduled-task:plain",
+            schedule: { type: "webhook", handler: "./triage.sh" },
+          }),
+        )
+        .pipe(Effect.flip);
+      assert.include(noSource.message, "need a Slack or command source");
+    }),
+  ),
+);
+
+it.effect("starts each run with the task's rules file and fails the run when it is missing", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    yield* fs.writeFileString(`${dir}/ONCALL.md`, "Never change AppConfig.\n");
+    yield* withService(({ service, launches }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          yield* webhookTaskInput({
+            rulesFile: "ONCALL.md",
+            workspaceStrategy: { type: "existing_worktree", worktreePath: dir },
+          }),
+        );
+        yield* service.triggerWebhook(requestFor(task));
+        const text = (yield* Queue.take(launches)).initialMessage?.text ?? "";
+        assert.isTrue(
+          text.startsWith("Rules for this task (from ONCALL.md):\n\nNever change AppConfig."),
+        );
+        assert.include(text, "Review this PR:");
+
+        yield* fs.remove(`${dir}/ONCALL.md`);
+        yield* service.triggerWebhook(requestFor(task));
+        const failed = yield* service
+          .findSettled(task.id)
+          .pipe(Effect.repeat({ until: (current) => current?.lastRunStatus === "failed" }));
+        assert.include(failed?.lastRunError ?? "", "Could not read rules file");
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

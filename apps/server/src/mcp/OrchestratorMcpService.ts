@@ -345,6 +345,9 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
       ? {}
       : { webhookSignature: task.webhook.hasSecret ? "set" : "none" }),
     ...(task.blockedByPolicy === undefined ? {} : { blockedByPolicy: task.blockedByPolicy }),
+    ...(task.rulesFile === undefined ? {} : { rulesFile: task.rulesFile }),
+    ...(task.allowedTools === undefined ? {} : { allowedTools: task.allowedTools }),
+    ...(task.sourceHealth === undefined ? {} : { sourceHealth: task.sourceHealth }),
   };
 }
 
@@ -2737,6 +2740,8 @@ const make = Effect.gen(function* () {
         interactionMode: limits.interactionMode,
         createdBy: "agent",
         creationSource: "mcp",
+        ...(input.rulesFile === undefined ? {} : { rulesFile: input.rulesFile }),
+        ...(input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools }),
         ...(commandId === undefined ? {} : { commandId }),
       };
       // A replayed key rewrites the task it created, which its user may since have raised or
@@ -2855,6 +2860,8 @@ const make = Effect.gen(function* () {
           interactionMode: existing.interactionMode,
           createdBy: existing.createdBy,
           creationSource: existing.creationSource,
+          ...(input.rulesFile === undefined ? {} : { rulesFile: input.rulesFile }),
+          ...(input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools }),
         };
         const { task } = yield* scheduledTasks
           .upsert(upsertInput)

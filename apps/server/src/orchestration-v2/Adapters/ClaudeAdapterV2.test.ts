@@ -208,6 +208,7 @@ interface ClaudeTurnOptions {
   readonly inlineContextLength?: number;
   readonly createdBy?: ProviderAdapter.ProviderAdapterV2TurnMessage["createdBy"];
   readonly creationSource?: ProviderAdapter.ProviderAdapterV2TurnMessage["creationSource"];
+  readonly allowedTools?: ReadonlyArray<string>;
 }
 
 const makeClaudeHarness = Effect.fn("ClaudeAdapterV2.test.makeHarness")(function* (
@@ -308,6 +309,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapterV2.test.makeHarness")(function
         rootNodeId: NodeId.make(`node-${attemptId}`),
         providerThread,
         message: {
+          ...(opts.allowedTools === undefined ? {} : { allowedTools: opts.allowedTools }),
           createdBy: opts.createdBy ?? "user",
           creationSource: opts.creationSource ?? "web",
           messageId: MessageId.make(`message-${attemptId}`),
@@ -7300,6 +7302,60 @@ describe("ClaudeAdapterV2 background tasks, wakes, ScheduleWakeup, Monitor, Stop
         assert.include(assistantTexts(), "Scheduled answer.");
         assert.lengthOf(h.continuationRequests, 2);
         assert.deepInclude(h.publishedRoster()[0], { taskId, kind: "monitor", awaited: true });
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "a scheduled task's tool limit denies other tools through PreToolUse, in full access too",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        yield* h.startTurn("Triage the page.", {
+          allowedTools: ["Read", "Bash(pd incident ack:*)", "mcp__pagerduty__*"],
+          runtimePolicy: { runtimeMode: "full-access" },
+        });
+        const decide = (toolName: string, toolInput: Record<string, unknown>) =>
+          Effect.forEach(
+            (h.claude.latestOptions()?.hooks?.PreToolUse ?? []).flatMap((m) => m.hooks),
+            (hook) =>
+              Effect.promise((signal) =>
+                hook(
+                  {
+                    hook_event_name: "PreToolUse",
+                    session_id: NATIVE_SESSION,
+                    transcript_path: "/tmp/transcript.jsonl",
+                    cwd: "/tmp",
+                    tool_name: toolName,
+                    tool_input: toolInput,
+                    tool_use_id: "tool-1",
+                  },
+                  "tool-1",
+                  { signal },
+                ),
+              ),
+          ).pipe(
+            Effect.map((outputs) =>
+              outputs.some(
+                (output) =>
+                  "hookSpecificOutput" in output &&
+                  output.hookSpecificOutput?.hookEventName === "PreToolUse" &&
+                  output.hookSpecificOutput.permissionDecision === "deny",
+              )
+                ? "deny"
+                : "allow",
+            ),
+          );
+        assert.equal(yield* decide("Bash", { command: "pd incident ack P1" }), "allow");
+        assert.equal(yield* decide("mcp__pagerduty__ack", {}), "allow");
+        assert.equal(yield* decide("ToolSearch", { query: "pagerduty" }), "allow");
+        assert.equal(yield* decide("Bash", { command: "pd incident ack P1; rm -rf /" }), "deny");
+        assert.equal(yield* decide("mcp__datadog__update_monitor", {}), "deny");
+        assert.equal(yield* decide("Write", { file_path: "/tmp/x" }), "deny");
+        yield* h.finishTurn("Acked.");
+
+        // A turn without a limit (the user typing in the same thread) is not limited.
+        yield* h.startTurn("Anything else?", { providerTurnOrdinal: 2 });
+        assert.equal(yield* decide("Write", { file_path: "/tmp/x" }), "allow");
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 

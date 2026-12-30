@@ -202,6 +202,9 @@ describe("webhook scheduled tasks", () => {
       maxDeliveryAgeMinutes: null,
       dedupe: {},
       slack: null,
+      command: null,
+      handler: null,
+      activeWindow: null,
     });
     expect(scheduleFromDraft({ ...draft, signatureSecret: " new " })).toEqual({
       type: "webhook",
@@ -209,6 +212,9 @@ describe("webhook scheduled tasks", () => {
       maxDeliveryAgeMinutes: null,
       dedupe: {},
       slack: null,
+      command: null,
+      handler: null,
+      activeWindow: null,
     });
   });
 
@@ -225,6 +231,8 @@ describe("webhook scheduled tasks", () => {
       signature: null,
       maxDeliveryAgeMinutes: null,
       slack,
+      handler: null,
+      activeWindow: null,
     });
     expect(scheduleFromDraft({ ...draft, slackReaction: "", slackPollMinutes: "5" })).toMatchObject(
       {
@@ -234,6 +242,47 @@ describe("webhook scheduled tasks", () => {
     expect(scheduleFromDraft({ ...draft, slackQuery: " " })).toBeNull();
     expect(scheduleFromDraft({ ...draft, slackPollMinutes: "0.5" })).toBeNull();
     expect(scheduleFromDraft({ ...draft, slackReaction: ":eyes:" })).toBeNull();
+  });
+
+  it("keeps a command source, its handler and its window through an edit", () => {
+    const schedule = {
+      type: "webhook" as const,
+      signature: null,
+      command: { run: "pd incident list --json", everySeconds: 15 },
+      handler: "./triage.sh",
+      activeWindow: {
+        weekdays: [1, 2, 3, 4, 5],
+        start: "09:00",
+        end: "18:00",
+        timeZone: "Asia/Kolkata",
+      },
+    };
+    const draft = taskToDraft({
+      ...webhookTask,
+      schedule,
+      rulesFile: "ONCALL.md",
+      allowedTools: ["Read", "Bash(pd incident ack:*)"],
+    });
+    expect(draft.scheduleMode).toBe("command");
+    expect(draft.allowedTools).toBe("Read\nBash(pd incident ack:*)");
+    expect(scheduleFromDraft({ ...draft, title: "Renamed" })).toEqual({
+      type: "webhook",
+      signature: null,
+      maxDeliveryAgeMinutes: null,
+      slack: null,
+      command: schedule.command,
+      handler: "./triage.sh",
+      activeWindow: schedule.activeWindow,
+    });
+    // Turning the window off clears it; a window needs hours or an on-call command.
+    expect(scheduleFromDraft({ ...draft, windowEnabled: false })).toMatchObject({
+      activeWindow: null,
+    });
+    expect(
+      scheduleFromDraft({ ...draft, windowStart: "", windowEnd: "", windowCommand: "" }),
+    ).toBeNull();
+    expect(scheduleFromDraft({ ...draft, commandEverySeconds: "5" })).toBeNull();
+    expect(scheduleFromDraft({ ...draft, commandRun: " " })).toBeNull();
   });
 
   it("sends filters only when the form changed them", () => {

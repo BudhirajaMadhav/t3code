@@ -65,7 +65,10 @@ function scheduledTaskLookupLayer(tasks: ReadonlyMap<ScheduledTaskId, ScheduledT
       listWebhookDeliveries: unsupported,
       getWebhookDelivery: unsupported,
       triggerWebhook: unsupported,
-      recordSlackPollFailure: unsupported,
+      recordSourcePollFailure: unsupported,
+      recordSourceDecision: unsupported,
+      runTaskScript: unsupported,
+      publishSourceHealth: unsupported,
     }),
   );
 }

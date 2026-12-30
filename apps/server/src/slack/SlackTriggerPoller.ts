@@ -22,6 +22,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import { makeTaskSources } from "../scheduledTasks/TaskSourcePoller.ts";
 import { findFailedWebhookFilter } from "../scheduledTasks/webhookFilter.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as SlackReader from "./SlackReader.ts";
@@ -30,7 +31,7 @@ import type { SlackSearchMessage } from "./slackThreadWatch.ts";
 const TICK = "30 seconds";
 /** Search can list a message after newer ones, so each poll reads this far back again. */
 const OVERLAP_SECONDS = 5 * 60;
-/** After a restart a task catches up at most this far back, like a relay-held webhook. */
+/** A task with no saved position catches up at most this far back, like a relay-held webhook. */
 const CATCH_UP_SECONDS = 24 * 60 * 60;
 
 export class SlackTriggerPoller extends Context.Service<
@@ -56,9 +57,6 @@ interface PollState {
   /** Unix seconds, inclusive, for the next search. */
   readonly since: number;
   readonly lastPolledAt: number;
-  /** `channel:ts` of messages already handled, kept while they can come back in the overlap. */
-  readonly seen: ReadonlyMap<string, number>;
-  readonly lastError: string | null;
 }
 
 const decodeLinks = Schema.decodeUnknownOption(
@@ -120,6 +118,7 @@ const make = Effect.gen(function* () {
   const reader = yield* SlackReader.SlackReader;
   const sql = yield* SqlClient.SqlClient;
   const sweeping = yield* Semaphore.make(1);
+  const sources = yield* makeTaskSources;
   const states = new Map<ScheduledTaskId, PollState>();
   let firstSweep = true;
 
@@ -173,22 +172,10 @@ const make = Effect.gen(function* () {
     // own. Messages Claude sent through the connector never run, so a reply cannot start a loop.
     const confirmed = yield* reader.readMessage(message);
     if (confirmed === null || confirmed.sentByClaude) return "skipped";
-    const result = yield* tasks.triggerWebhook({
-      ...request,
-      relayDeliveryId: `slack:${task.id}:${message.channelId}:${message.ts}`,
-      receivedAt: DateTime.formatIso(DateTime.makeUnsafe(Number(message.ts) * 1_000)),
-      slack: {
-        targetThreadId:
-          linked.get(`${message.channelId}:${message.threadTs ?? message.ts}`) ?? null,
-      },
-    });
-    if (result._tag === "rate_limited") return "retry";
-    const taken =
-      result._tag === "accepted" &&
-      (result.outcome === "accepted" || result.outcome === "coalesced");
-    const reaction = task.schedule.slack.reaction;
-    if (taken && reaction !== undefined) {
-      yield* reader
+    const addReaction = Effect.suspend(() => {
+      const reaction = task.schedule.slack.reaction;
+      if (reaction === undefined) return Effect.void;
+      return reader
         .addReaction({ channelId: message.channelId, ts: message.ts, emoji: reaction })
         .pipe(
           Effect.catchTags({
@@ -199,7 +186,31 @@ const make = Effect.gen(function* () {
               }),
           }),
         );
-    }
+    });
+    const outcome = yield* sources.processEvent(task, {
+      id: messageKey(message),
+      bodyText,
+      escalate: Effect.fnUntraced(function* (note) {
+        const result = yield* tasks.triggerWebhook({
+          ...request,
+          relayDeliveryId: `slack:${task.id}:${message.channelId}:${message.ts}`,
+          receivedAt: DateTime.formatIso(DateTime.makeUnsafe(Number(message.ts) * 1_000)),
+          slack: {
+            targetThreadId:
+              linked.get(`${message.channelId}:${message.threadTs ?? message.ts}`) ?? null,
+          },
+          ...(note === undefined ? {} : { handlerNote: note }),
+        });
+        if (result._tag === "rate_limited") return "retry" as const;
+        return result._tag === "accepted" &&
+          (result.outcome === "accepted" || result.outcome === "coalesced")
+          ? ("taken" as const)
+          : ("skipped" as const);
+      }),
+    });
+    if (outcome === "retry") return "retry";
+    // The reaction marks a message as picked up: run by the agent or settled by the handler.
+    if (outcome === "escalated" || outcome === "handled") yield* addReaction;
     return "handled";
   });
 
@@ -216,22 +227,28 @@ const make = Effect.gen(function* () {
       const detail = found.failure.detail;
       yield* Effect.logWarning("slack trigger search failed", { taskId: task.id, detail });
       // One log row per distinct error, so a long outage does not flood the delivery list.
-      if (detail !== state.lastError) {
+      const message = `Slack search failed: ${detail}`;
+      if (yield* sources.recordPoll(task, { error: message })) {
         yield* tasks
-          .recordSlackPollFailure(task.id, detail)
+          .recordSourcePollFailure(task.id, message)
           .pipe(
             Effect.catchCause((cause) => Effect.logWarning("slack trigger log failed", { cause })),
           );
       }
-      return { ...state, lastPolledAt: now, lastError: detail };
+      return { ...state, lastPolledAt: now };
     }
     const { messages, truncated } = found.success;
-    const seen = new Map(state.seen);
+    // Handled messages are kept in the database, so a restart inside the overlap skips them too.
+    const seen = yield* sources.seenIds(task.id, messages.map(messageKey));
+    const done: string[] = [];
     let linked: ReadonlyMap<string, ThreadId> | undefined;
     let stoppedAt: SlackSearchMessage | undefined;
     for (const message of messages) {
       const key = messageKey(message);
-      if (seen.has(key)) continue;
+      if (seen.has(key)) {
+        done.push(key);
+        continue;
+      }
       if (!message.sentByClaude) {
         linked ??= yield* readLinkedThreads;
         const outcome = yield* deliver(task, message, linked).pipe(
@@ -246,11 +263,13 @@ const make = Effect.gen(function* () {
           break;
         }
       }
-      seen.set(key, Math.floor(Number(message.ts)));
+      done.push(key);
     }
     const since = nextSince({ since: state.since, nowSeconds, messages, truncated, stoppedAt });
-    for (const [key, at] of seen) if (at < since - 60) seen.delete(key);
-    return { ...state, since, seen, lastPolledAt: now, lastError: null };
+    yield* sources.touchSeen(task.id, done);
+    // Saved so a restart or a sleep resumes here, however long the gap.
+    yield* sources.recordPoll(task, { error: null, cursor: String(since) });
+    return { ...state, since, lastPolledAt: now };
   });
 
   const sweep = sweeping
@@ -264,17 +283,31 @@ const make = Effect.gen(function* () {
         for (const id of states.keys()) if (!activeIds.has(id)) states.delete(id);
         for (const task of active) {
           const existing = states.get(task.id);
-          const state: PollState =
+          // After a restart a task resumes from its saved position, however long the gap. A task
+          // turned on again while running starts fresh, so the pause is skipped as before.
+          const saved =
             existing !== undefined && existing.createdAt === task.createdAt
+              ? null
+              : firstSweep
+                ? Number(yield* sources.loadCursor(task))
+                : 0;
+          const state: PollState =
+            saved === null && existing !== undefined
               ? existing
               : {
                   createdAt: task.createdAt,
-                  since: initialSince(task, Math.floor(now / 1_000), firstSweep),
+                  since:
+                    saved !== null && Number.isFinite(saved) && saved > 0
+                      ? saved
+                      : initialSince(task, Math.floor(now / 1_000), firstSweep),
                   lastPolledAt: 0,
-                  seen: new Map(),
-                  lastError: null,
                 };
           if (now - state.lastPolledAt < task.schedule.slack.pollEveryMs) {
+            states.set(task.id, state);
+            continue;
+          }
+          // Outside the window nothing polls; the saved position catches up when it opens.
+          if (!(yield* sources.isActive(task, now))) {
             states.set(task.id, state);
             continue;
           }

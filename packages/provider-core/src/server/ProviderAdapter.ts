@@ -90,6 +90,8 @@ export const ProviderAdapterV2TurnMessage = Schema.Struct({
   senderThreadId: OrchestrationV2ConversationMessage.fields.senderThreadId,
   /** Pending steers included in this prompt, in delivery order. */
   carriedSteerMessageIds: Schema.optional(Schema.Array(MessageId)),
+  /** Fork: a scheduled task's tool limit. Adapters that cannot enforce it never receive it. */
+  allowedTools: Schema.optional(Schema.Array(Schema.String)),
 });
 export type ProviderAdapterV2TurnMessage = typeof ProviderAdapterV2TurnMessage.Type;
 

@@ -116,6 +116,8 @@ import {
   matchesScheduledTaskScope,
   scheduleFromDraft,
   slackDraft,
+  sourceDraft,
+  allowedToolsFromDraft,
   scheduleLabel,
   scheduledTaskDefaultModel,
   weekdayShortLabel,
@@ -231,6 +233,9 @@ const EMPTY_DRAFT: DraftState = {
   savedFilters: [],
   ...slackDraft(undefined),
   slackQuery: "from:me",
+  ...sourceDraft(undefined),
+  rulesFile: "",
+  allowedTools: "",
 };
 
 /** Starting points offered while an environment has no tasks; each opens the editor prefilled. */
@@ -1017,6 +1022,26 @@ function ScheduledTaskRow({
             <ScheduledTaskThreadLink environmentId={environmentId} threadId={task.threadId} />
           ) : null}
           {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
+          {task.sourceHealth === undefined ? null : (
+            <span>
+              {task.sourceHealth.lastPolledAt === null ? (
+                gt`Not polled yet`
+              ) : (
+                <T>
+                  Polled <ScheduledRelativeLabel value={task.sourceHealth.lastPolledAt} />
+                </T>
+              )}{" "}
+              ·{" "}
+              {gt`${{ handled: task.sourceHealth.handled }} handled, ${{ escalated: task.sourceHealth.escalated }} to the agent, ${{ dropped: task.sourceHealth.dropped }} dropped`}
+            </span>
+          )}
+          {task.sourceHealth?.lastError ? (
+            <span className="text-destructive">
+              {task.sourceHealth.consecutiveFailures > 1
+                ? gt`${{ error: task.sourceHealth.lastError }} (${{ count: task.sourceHealth.consecutiveFailures }} polls in a row)`
+                : task.sourceHealth.lastError}
+            </span>
+          ) : null}
         </div>
       }
       control={
@@ -1664,6 +1689,13 @@ function ScheduledTaskEditorForm({
   const offersSlack =
     environment?.serverConfig?.environment.capabilities.scheduledTaskSlackTriggers === true ||
     draft.scheduleMode === "slack";
+  // Fork: command sources, handler scripts, active windows, rules files and tool limits.
+  const offersSources =
+    environment?.serverConfig?.environment.capabilities.scheduledTaskCommandSources === true;
+  const eventMode =
+    draft.scheduleMode === "webhook" ||
+    draft.scheduleMode === "slack" ||
+    draft.scheduleMode === "command";
   // Pinned first. The chosen project stays listed after it is archived.
   const projects = scopedProjects
     .filter(
@@ -1765,10 +1797,7 @@ function ScheduledTaskEditorForm({
       return;
     }
     const parsedFilters = parseWebhookFilterDrafts(draft.filters, m);
-    if (
-      (draft.scheduleMode === "webhook" || draft.scheduleMode === "slack") &&
-      "error" in parsedFilters
-    ) {
+    if (eventMode && "error" in parsedFilters) {
       reportFailure(gt`Invalid filter`, parsedFilters.error);
       return;
     }
@@ -1833,6 +1862,12 @@ function ScheduledTaskEditorForm({
         draft.runtimeMode,
       interactionMode: draft.interactionMode,
       ...(offersGateScripts ? { gateScript: draft.gateScript.trim() || null } : {}),
+      ...(offersSources
+        ? {
+            rulesFile: draft.rulesFile.trim() || null,
+            allowedTools: allowedToolsFromDraft(draft.allowedTools),
+          }
+        : {}),
       creationSource: "web",
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
@@ -2156,7 +2191,8 @@ function ScheduledTaskEditorForm({
                     mode === "once" ||
                     mode === "interval" ||
                     mode === "webhook" ||
-                    mode === "slack"
+                    mode === "slack" ||
+                    mode === "command"
                   )
                     setDraft((current) => {
                       const suggested =
@@ -2177,7 +2213,9 @@ function ScheduledTaskEditorForm({
                             ? DEFAULT_WEBHOOK_PROMPT
                             : mode === "slack"
                               ? DEFAULT_SLACK_PROMPT
-                              : current.prompt,
+                              : mode === "command"
+                                ? DEFAULT_WEBHOOK_PROMPT
+                                : current.prompt,
                       };
                     });
                 }}
@@ -2207,20 +2245,70 @@ function ScheduledTaskEditorForm({
                     <T>On Slack message</T>
                   </Toggle>
                 ) : null}
+                {offersSources || draft.scheduleMode === "command" ? (
+                  <Toggle
+                    value="command"
+                    disabled={webhookDenial !== undefined && draft.scheduleMode !== "command"}
+                  >
+                    <T>On command output</T>
+                  </Toggle>
+                ) : null}
               </ToggleGroup>
             </div>
 
             {webhookDenial !== undefined ? (
               <ManagedNotice>
-                {draft.scheduleMode === "webhook" || draft.scheduleMode === "slack"
+                {eventMode
                   ? gt`${{ webhookDenial }} Switch this task to a time or an interval, or turn it off, to save it.`
                   : webhookDenial}
               </ManagedNotice>
             ) : null}
             {/* A disabled task still saves, so keep its fields reachable for fixing. */}
-            {(draft.scheduleMode === "webhook" || draft.scheduleMode === "slack") &&
+            {eventMode &&
             webhookDenial !== undefined &&
-            draft.enabled ? null : draft.scheduleMode === "slack" ? (
+            draft.enabled ? null : draft.scheduleMode === "command" ? (
+              <div className="space-y-4">
+                <p className="text-xs text-muted-foreground">
+                  {gt`The command's output is a JSON array or JSON lines of items, each with an ${{ id: "id" }}. Each item with a new id runs the prompt once, with the item as ${{ body: "{{body}}" }}. To keep a position, print ${{ shape: "{items, cursor}" }}; the next run reads it from ${{ env: "$T3_SOURCE_CURSOR" }}.`}
+                </p>
+                <Field label={gt`Command`} htmlFor="scheduled-task-command-run">
+                  <Input
+                    id="scheduled-task-command-run"
+                    // oxlint-disable-next-line t3code/no-untranslated-copy -- example shell command
+                    placeholder="pd incident list --json"
+                    value={draft.commandRun}
+                    onChange={(event) =>
+                      setDraft((current) => ({ ...current, commandRun: event.target.value }))
+                    }
+                  />
+                </Field>
+                <Field
+                  label={gt`Run every`}
+                  hint={gt`seconds, at least 10`}
+                  htmlFor="scheduled-task-command-every"
+                >
+                  <Input
+                    id="scheduled-task-command-every"
+                    type="number"
+                    nativeInput
+                    min={10}
+                    step={1}
+                    value={draft.commandEverySeconds}
+                    onChange={(event) =>
+                      setDraft((current) => ({
+                        ...current,
+                        commandEverySeconds: event.target.value,
+                      }))
+                    }
+                  />
+                </Field>
+                <WebhookFiltersField
+                  filters={draft.filters}
+                  onChange={(filters) => setDraft((current) => ({ ...current, filters }))}
+                />
+                <PolledSourceFields draft={draft} setDraft={setDraft} />
+              </div>
+            ) : draft.scheduleMode === "slack" ? (
               <div className="space-y-4">
                 <p className="text-xs text-muted-foreground">
                   {gt`Each new Slack message the search finds runs the prompt. Use ${{ text: "{{body.text}}" }}, ${{ permalink: "{{body.permalink}}" }}, ${{ author: "{{body.author}}" }} or ${{ body: "{{body}}" }} in the prompt. A message in a Slack thread linked to a thread goes to that thread instead. Messages Claude sent never run.`}
@@ -2282,6 +2370,7 @@ function ScheduledTaskEditorForm({
                 <p className="text-xs text-muted-foreground">
                   {gt`To run only when a message mentions someone, such as @Claude, filter ${{ path: "body.mentions[]" }} equals their Slack member ID.`}
                 </p>
+                {offersSources ? <PolledSourceFields draft={draft} setDraft={setDraft} /> : null}
               </div>
             ) : draft.scheduleMode === "webhook" ? (
               <div className="space-y-4">
@@ -2558,9 +2647,49 @@ function ScheduledTaskEditorForm({
             )}
           </div>
 
-          {offersGateScripts &&
-          draft.scheduleMode !== "webhook" &&
-          draft.scheduleMode !== "slack" ? (
+          {offersSources ? (
+            <div className="space-y-4">
+              <Field label={gt`Rules file`} hint={gt`optional`} htmlFor="scheduled-task-rules">
+                <Input
+                  id="scheduled-task-rules"
+                  placeholder="docs/oncall-rules.md"
+                  value={draft.rulesFile}
+                  onChange={(event) =>
+                    setDraft((current) => ({ ...current, rulesFile: event.target.value }))
+                  }
+                />
+              </Field>
+              <p className="text-xs text-muted-foreground">
+                <T>
+                  Every run starts with this Markdown file. A path is read from the project folder.
+                </T>
+              </p>
+              <Field
+                label={gt`Allowed tools`}
+                hint={gt`one per line, optional`}
+                htmlFor="scheduled-task-allowed-tools"
+              >
+                <Textarea
+                  id="scheduled-task-allowed-tools"
+                  rows={3}
+                  // oxlint-disable-next-line t3code/no-untranslated-copy -- example tool rules
+                  placeholder={"Read\nBash(pd incident ack:*)\nmcp__pagerduty__*"}
+                  value={draft.allowedTools}
+                  onChange={(event) =>
+                    setDraft((current) => ({ ...current, allowedTools: event.target.value }))
+                  }
+                />
+              </Field>
+              <p className="text-xs text-muted-foreground">
+                <T>
+                  When set, runs can call only these tools; T3 Code blocks every other call. Claude
+                  providers only.
+                </T>
+              </p>
+            </div>
+          ) : null}
+
+          {offersGateScripts && !eventMode ? (
             <div className="space-y-2">
               <Field label={gt`Gate script`} hint={gt`optional`} htmlFor="scheduled-task-gate">
                 <Input
@@ -2611,9 +2740,7 @@ function ScheduledTaskEditorForm({
             !connected ||
             !tasksQuery.data ||
             automaticBaseRefLoading ||
-            (draft.enabled &&
-              (draft.scheduleMode === "webhook" || draft.scheduleMode === "slack") &&
-              webhookDenial !== undefined)
+            (draft.enabled && eventMode && webhookDenial !== undefined)
           }
           onClick={() => void submit()}
         >
@@ -2621,5 +2748,121 @@ function ScheduledTaskEditorForm({
         </Button>
       </DialogFooter>
     </>
+  );
+}
+
+/** Fork: the handler script and active window that Slack and command sources share. */
+function PolledSourceFields({
+  draft,
+  setDraft,
+}: {
+  readonly draft: DraftState;
+  readonly setDraft: (update: (current: DraftState) => DraftState) => void;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const locale = useLocale();
+  return (
+    <div className="space-y-4">
+      <Field label={gt`Handler script`} hint={gt`optional`} htmlFor="scheduled-task-handler">
+        <Input
+          id="scheduled-task-handler"
+          placeholder="./scripts/triage.sh"
+          value={draft.handler}
+          onChange={(event) => setDraft((current) => ({ ...current, handler: event.target.value }))}
+        />
+      </Field>
+      <p className="text-xs text-muted-foreground">
+        {gt`Runs first for each event, with its JSON on stdin. Print ${{ handled: "handled" }} (done, no agent), ${{ drop: "drop" }}, or ${{ escalate: "escalate" }} (run the agent) on the first line; later lines are a note for the agent. If the script fails, the agent runs.`}
+      </p>
+      <div className="flex items-center justify-between gap-4">
+        <Label htmlFor="scheduled-task-window">
+          <T>Only during set hours</T>
+        </Label>
+        <Switch
+          id="scheduled-task-window"
+          checked={draft.windowEnabled}
+          onCheckedChange={(windowEnabled) =>
+            setDraft((current) => ({ ...current, windowEnabled }))
+          }
+        />
+      </div>
+      {draft.windowEnabled ? (
+        <div className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Field label={gt`From`} htmlFor="scheduled-task-window-start">
+              <Input
+                id="scheduled-task-window-start"
+                type="time"
+                nativeInput
+                value={draft.windowStart}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, windowStart: event.target.value }))
+                }
+              />
+            </Field>
+            <Field label={gt`Until`} htmlFor="scheduled-task-window-end">
+              <Input
+                id="scheduled-task-window-end"
+                type="time"
+                nativeInput
+                value={draft.windowEnd}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, windowEnd: event.target.value }))
+                }
+              />
+            </Field>
+            <Field label={gt`Time zone`} hint={gt`optional`} htmlFor="scheduled-task-window-zone">
+              <Input
+                id="scheduled-task-window-zone"
+                // oxlint-disable-next-line t3code/no-untranslated-copy -- example IANA zone
+                placeholder="Asia/Kolkata"
+                value={draft.windowTimeZone}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, windowTimeZone: event.target.value }))
+                }
+              />
+            </Field>
+          </div>
+          <ToggleGroup
+            multiple
+            variant="outline"
+            size="sm"
+            aria-label={gt`Days to poll`}
+            value={[...draft.windowWeekdays].map(String)}
+            onValueChange={(values) => {
+              if (values.length === 0) return;
+              setDraft((current) => ({ ...current, windowWeekdays: new Set(values.map(Number)) }));
+            }}
+          >
+            {WEEKDAY_ORDER.map((day) => (
+              <Toggle key={day} value={String(day)} aria-label={weekdayShortLabel(day, locale)}>
+                {messages(WEEKDAY_SHORT[day])}
+              </Toggle>
+            ))}
+          </ToggleGroup>
+          <Field
+            label={gt`On-call check`}
+            hint={gt`command, optional`}
+            htmlFor="scheduled-task-window-command"
+          >
+            <Input
+              id="scheduled-task-window-command"
+              placeholder="./scripts/am-i-on-call.sh"
+              value={draft.windowCommand}
+              onChange={(event) =>
+                setDraft((current) => ({ ...current, windowCommand: event.target.value }))
+              }
+            />
+          </Field>
+          <p className="text-xs text-muted-foreground">
+            <T>
+              Outside these hours, or while the check exits non-zero, the task does not poll. What
+              is still there when the window opens runs then.
+            </T>
+          </p>
+        </div>
+      ) : null}
+    </div>
   );
 }

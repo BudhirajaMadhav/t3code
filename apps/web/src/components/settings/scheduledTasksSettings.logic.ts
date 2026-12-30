@@ -11,6 +11,8 @@ import {
   type ScheduledTaskThreadMode,
   type ScheduledTaskUpsertSchedule,
   type ScheduledTaskWebhookSlackSource,
+  type ScheduledTaskActiveWindow,
+  MIN_COMMAND_SOURCE_INTERVAL_SECONDS,
   scheduledTaskThreadMode,
   type ModelSelection,
   type RuntimeMode,
@@ -57,7 +59,13 @@ export function scheduleLabel(
   locale: string = getActiveLocale(),
 ): string {
   if (schedule.type === "webhook")
-    return resolve(schedule.slack === undefined ? msg("On webhook") : msg("On Slack message"));
+    return resolve(
+      schedule.slack !== undefined
+        ? msg("On Slack message")
+        : schedule.command !== undefined
+          ? msg("On command output")
+          : msg("On webhook"),
+    );
   if (schedule.type === "once") {
     return resolve(
       msg`Once, ${{ time: formatDateTimeTimestamp(schedule.runAt, timestampFormat) }}`,
@@ -123,7 +131,7 @@ export function validateScheduledTasksSearch(raw: Record<string, unknown>): {
   };
 }
 
-export type ScheduleMode = "fixed" | "once" | "interval" | "webhook" | "slack";
+export type ScheduleMode = "fixed" | "once" | "interval" | "webhook" | "slack" | "command";
 export type WorkspaceMode = "root" | "worktree" | "existing_worktree";
 
 export interface DraftState {
@@ -170,7 +178,23 @@ export interface DraftState {
   readonly slackPollMinutes: string;
   /** Emoji name without colons; empty for none. */
   readonly slackReaction: string;
+  /** Fork: a command source, and what Slack and command sources share. */
+  readonly commandRun: string;
+  readonly commandEverySeconds: string;
+  readonly handler: string;
+  readonly windowEnabled: boolean;
+  readonly windowStart: string;
+  readonly windowEnd: string;
+  readonly windowWeekdays: ReadonlySet<number>;
+  readonly windowTimeZone: string;
+  readonly windowCommand: string;
+  /** Fork: every run's rules file and tool limit. Tools are one per line. */
+  readonly rulesFile: string;
+  readonly allowedTools: string;
 }
+
+/** Slack and command tasks poll a source, so they get a handler and an active window. */
+const isPolledMode = (mode: ScheduleMode) => mode === "slack" || mode === "command";
 
 export const WEBHOOK_SIGNATURE_DEFAULTS = {
   signatureHeader: "x-hub-signature-256",
@@ -198,9 +222,34 @@ export function scheduleDraftErrors(draft: DraftState, resolve: MessageResolver 
   }
   if (draft.scheduleMode === "fixed" && !draft.timeOfDay)
     return invalidRunTime(resolve(msg("Pick a time.")));
+  const windowErrors =
+    isPolledMode(draft.scheduleMode) &&
+    draft.windowEnabled &&
+    !draft.windowCommand.trim() &&
+    !(draft.windowStart && draft.windowEnd)
+      ? [
+          {
+            title: resolve(msg("Invalid active window")),
+            description: resolve(msg("Set start and end hours, an on-call command, or both.")),
+          },
+        ]
+      : [];
+  if (draft.scheduleMode === "command") {
+    const title = resolve(msg("Invalid command source"));
+    const errors = [...windowErrors];
+    if (!draft.commandRun.trim())
+      errors.push({ title, description: resolve(msg("Enter the command to run.")) });
+    const seconds = Number(draft.commandEverySeconds);
+    if (!Number.isInteger(seconds) || seconds < MIN_COMMAND_SOURCE_INTERVAL_SECONDS)
+      errors.push({
+        title,
+        description: resolve(msg("Run the command every whole number of seconds, at least 10.")),
+      });
+    return errors;
+  }
   if (draft.scheduleMode === "slack") {
     const title = resolve(msg("Invalid Slack settings"));
-    const errors: Array<{ title: string; description: string }> = [];
+    const errors: Array<{ title: string; description: string }> = [...windowErrors];
     if (!draft.slackQuery.trim())
       errors.push({ title, description: resolve(msg("Enter a Slack search, such as from:me.")) });
     const minutes = Number(draft.slackPollMinutes);
@@ -255,6 +304,8 @@ const WEBHOOK_DELIVERY_LABELS: Record<string, string | Msg> = {
   disabled: msg("Task paused"),
   rate_limited: msg("Rate limited"),
   expired: msg("Too old"),
+  handled: msg("Handled by script"),
+  dropped: msg({ context: "webhook delivery outcome" })`Dropped`,
 };
 
 export function webhookDeliveryLabel(
@@ -275,8 +326,47 @@ export function webhookDeliveryLabel(
 
 const SLACK_REACTION = /^[a-z0-9_+'-]+$/;
 
+function activeWindowFromDraft(draft: DraftState): ScheduledTaskActiveWindow | null {
+  if (!draft.windowEnabled) return null;
+  const everyDay = draft.windowWeekdays.size === 0 || draft.windowWeekdays.size === 7;
+  const command = draft.windowCommand.trim();
+  const timeZone = draft.windowTimeZone.trim();
+  return {
+    ...(everyDay ? {} : { weekdays: [...draft.windowWeekdays].toSorted() }),
+    ...(draft.windowStart && draft.windowEnd
+      ? { start: draft.windowStart, end: draft.windowEnd }
+      : {}),
+    ...(timeZone ? { timeZone } : {}),
+    ...(command ? { command } : {}),
+  };
+}
+
+/** The handler and window a polled task saves; null clears them on the server. */
+const polledFields = (draft: DraftState) => ({
+  handler: draft.handler.trim() || null,
+  activeWindow: activeWindowFromDraft(draft),
+});
+
 export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedule | null {
   if (scheduleDraftErrors(draft).length > 0) return null;
+  if (draft.scheduleMode === "command") {
+    const parsedFilters = parseWebhookFilterDrafts(draft.filters);
+    if (!("filters" in parsedFilters)) return null;
+    return {
+      type: "webhook",
+      signature: null,
+      maxDeliveryAgeMinutes: null,
+      slack: null,
+      command: {
+        run: draft.commandRun.trim(),
+        everySeconds: Number(draft.commandEverySeconds),
+      },
+      ...polledFields(draft),
+      ...(webhookFilterDraftsChanged(draft.savedFilters, draft.filters)
+        ? { filters: parsedFilters.filters }
+        : {}),
+    };
+  }
   if (draft.scheduleMode === "slack") {
     const parsedFilters = parseWebhookFilterDrafts(draft.filters);
     if (!("filters" in parsedFilters)) return null;
@@ -290,6 +380,7 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
         pollEveryMs: Number(draft.slackPollMinutes) * 60_000,
         ...(reaction ? { reaction } : {}),
       },
+      ...polledFields(draft),
       ...(webhookFilterDraftsChanged(draft.savedFilters, draft.filters)
         ? { filters: parsedFilters.filters }
         : {}),
@@ -350,6 +441,9 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
         : {}),
       // A server keeps a Slack source that is left out, so switching to requests clears it.
       slack: null,
+      command: null,
+      handler: null,
+      activeWindow: null,
     };
   }
   if (draft.scheduleMode === "interval") {
@@ -390,7 +484,9 @@ export function taskToDraft(task: ScheduledTask): DraftState {
         ? "fixed"
         : schedule.type === "webhook" && schedule.slack !== undefined
           ? "slack"
-          : schedule.type,
+          : schedule.type === "webhook" && schedule.command !== undefined
+            ? "command"
+            : schedule.type,
     intervalMinutes:
       schedule.type === "interval" ? String(Math.max(1, schedule.everyMs / 60_000)) : "15",
     // A time input shows nothing for an unpadded hour such as 9:05, which agents may save.
@@ -429,7 +525,36 @@ export function taskToDraft(task: ScheduledTask): DraftState {
     filters,
     savedFilters: filters,
     ...slackDraft(schedule.type === "webhook" ? schedule.slack : undefined),
+    ...sourceDraft(schedule.type === "webhook" ? schedule : undefined),
+    rulesFile: task.rulesFile ?? "",
+    allowedTools: (task.allowedTools ?? []).join("\n"),
   };
+}
+
+export function sourceDraft(
+  schedule: Extract<ScheduledTask["schedule"], { type: "webhook" }> | undefined,
+) {
+  const window = schedule?.activeWindow;
+  return {
+    commandRun: schedule?.command?.run ?? "",
+    commandEverySeconds: String(schedule?.command?.everySeconds ?? 60),
+    handler: schedule?.handler ?? "",
+    windowEnabled: window !== undefined,
+    windowStart: window?.start?.padStart(5, "0") ?? "",
+    windowEnd: window?.end?.padStart(5, "0") ?? "",
+    windowWeekdays: new Set(window?.weekdays ?? [0, 1, 2, 3, 4, 5, 6]),
+    windowTimeZone: window?.timeZone ?? "",
+    windowCommand: window?.command ?? "",
+  } satisfies Partial<DraftState>;
+}
+
+/** One tool per line; an empty list clears the limit. */
+export function allowedToolsFromDraft(value: string): ReadonlyArray<string> | null {
+  const tools = value
+    .split("\n")
+    .map((tool) => tool.trim())
+    .filter((tool) => tool !== "");
+  return tools.length === 0 ? null : tools;
 }
 
 export function slackDraft(slack: ScheduledTaskWebhookSlackSource | undefined) {
