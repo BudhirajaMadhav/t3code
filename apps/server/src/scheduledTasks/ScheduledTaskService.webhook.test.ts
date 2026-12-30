@@ -1107,19 +1107,25 @@ it.effect("a failing source command counts failures and logs each new error once
         );
         const health = (yield* service.find(task.id))?.sourceHealth;
         assert.equal(health?.consecutiveFailures, 2);
-        assert.equal(health?.lastError, "Source command failed: Exited 1.");
+        assert.equal(health?.lastError, "Source command failed: Exited 1. pd: 401 Unauthorized");
         const { deliveries } = yield* service.listWebhookDeliveries({
           id: task.id,
           acceptAnyOutcome: true,
         });
         assert.deepStrictEqual(
           deliveries.map((delivery) => delivery.error),
-          ["Source command failed: Exited 1."],
+          ["Source command failed: Exited 1. pd: 401 Unauthorized"],
         );
       }),
     {
       run: () =>
-        Effect.succeed({ code: 1, stdout: "", stdoutTruncated: false, timedOut: false } as never),
+        Effect.succeed({
+          code: 1,
+          stdout: "",
+          stderr: "pd: 401 Unauthorized\n",
+          stdoutTruncated: false,
+          timedOut: false,
+        } as never),
     },
   ),
 );

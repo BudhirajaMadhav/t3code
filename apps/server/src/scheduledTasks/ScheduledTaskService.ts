@@ -178,6 +178,7 @@ export type TaskScriptResult =
       readonly _tag: "ran";
       readonly code: number | null;
       readonly stdout: string;
+      readonly stderr: string;
       readonly stdoutTruncated: boolean;
       readonly timedOut: boolean;
     }
@@ -1417,6 +1418,7 @@ export const layer = Layer.effect(
         _tag: "ran",
         code: result.success.code,
         stdout: result.success.stdout,
+        stderr: result.success.stderr,
         stdoutTruncated: result.success.stdoutTruncated,
         timedOut: false,
       } as const;

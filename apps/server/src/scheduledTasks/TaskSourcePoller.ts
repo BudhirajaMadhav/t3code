@@ -95,6 +95,12 @@ export function parseSourceOutput(
   return cursor === undefined ? { items } : { items, cursor };
 }
 
+/** The last stderr line, such as "401 Unauthorized", so a failed poll says why. */
+const lastLine = (stderr: string) => {
+  const line = stderr.trim().split("\n").at(-1)?.trim().slice(0, 200);
+  return line ? ` ${line}` : "";
+};
+
 export type HandlerDecision = "handled" | "escalate" | "drop";
 
 /** First stdout line is the decision, later lines the note. Anything else escalates. */
@@ -413,7 +419,7 @@ const make = Effect.gen(function* () {
       result._tag === "failed"
         ? result.reason
         : result.code !== 0
-          ? `Exited ${result.code ?? "without a code"}.`
+          ? `Exited ${result.code ?? "without a code"}.${lastLine(result.stderr)}`
           : result.stdoutTruncated
             ? "Output is over 1 MiB."
             : null;

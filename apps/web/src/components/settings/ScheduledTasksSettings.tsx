@@ -2182,6 +2182,7 @@ function ScheduledTaskEditorForm({
                 <T>Schedule</T>
               </Label>
               <ToggleGroup
+                className="flex-wrap"
                 aria-label={gt`Schedule type`}
                 value={[draft.scheduleMode]}
                 onValueChange={(values) => {

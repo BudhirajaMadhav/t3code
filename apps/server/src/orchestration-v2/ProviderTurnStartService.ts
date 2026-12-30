@@ -1441,6 +1441,21 @@ export const layer: Layer.Layer<
         return;
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
+      const allowedTools =
+        message?.scheduledTaskId === undefined
+          ? undefined
+          : yield* scheduledTaskAllowedTools(message.scheduledTaskId).pipe(Effect.orDie);
+      // Only Claude's hook can enforce the list, so other providers refuse the run.
+      if (allowedTools !== undefined && providerThread.driver !== CLAUDE_PROVIDER) {
+        const reason = "This scheduled task limits its tools, which only Claude providers enforce.";
+        yield* settleStartFailure({
+          signal: "scheduled-task-tool-limit-unsupported",
+          title: "Tool limit needs a Claude provider",
+          error: new Error(reason),
+          message: reason,
+        });
+        return;
+      }
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -3272,31 +3287,6 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const allowedTools =
-        message.scheduledTaskId === undefined
-          ? undefined
-          : yield* scheduledTaskAllowedTools(message.scheduledTaskId).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver: session.driver,
-                    threadId: projection.thread.id,
-                    providerThreadId: providerThread.id,
-                    runId: run.id,
-                    cause,
-                  }),
-              ),
-            );
-      // Only Claude's hook can enforce the list, so other providers refuse the run.
-      if (allowedTools !== undefined && session.driver !== CLAUDE_PROVIDER) {
-        return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
-          driver: session.driver,
-          threadId: projection.thread.id,
-          providerThreadId: providerThread.id,
-          runId: run.id,
-          cause: "This scheduled task limits its tools, which only Claude providers enforce.",
-        });
-      }
       const deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;

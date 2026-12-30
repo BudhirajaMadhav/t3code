@@ -27,7 +27,14 @@ describe("parseSourceOutput", () => {
 
 describe("parseHandlerOutput", () => {
   const ran = (stdout: string, code = 0) =>
-    parseHandlerOutput({ _tag: "ran", code, stdout, stdoutTruncated: false, timedOut: false });
+    parseHandlerOutput({
+      _tag: "ran",
+      code,
+      stdout,
+      stderr: "",
+      stdoutTruncated: false,
+      timedOut: false,
+    });
 
   it("reads the decision from the first line and the note from the rest", () => {
     assert.deepStrictEqual(ran("handled\nacked P1\n"), { decision: "handled", note: "acked P1" });
